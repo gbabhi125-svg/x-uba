@@ -364,7 +364,8 @@ function renderRemResult(out, actions, descriptions, before, after, full) {
 }
 
 /* ═════════════ PRIVILEGE GRAPH ═════════════ */
-function forceGraph(el, nodes, edges, { color, radius, width: wfn, label = (d) => d.label, height = 500, dist = 70, charge = -160, ring = null }) {
+function forceGraph(el, nodes, edges, { color, radius, width: wfn, opacity: ofn, label = (d) => d.label,
+                                        height = 500, dist = 70, charge = -160, ring = null, highlight = true }) {
   el.innerHTML = "";
   if (!window.d3) { el.innerHTML = `<div class="loading error">D3 missing: src/dashboard/static/js/d3.min.js</div>`; return null; }
   const width = el.clientWidth || 700;
@@ -380,8 +381,9 @@ function forceGraph(el, nodes, edges, { color, radius, width: wfn, label = (d) =
     const R = Math.min(width, height) / 2 - 40;
     sim.force("radial", d3.forceRadial((d) => ring(d) * R, width / 2, height / 2).strength(1));
   }
+  const baseOpacity = (d) => ofn ? ofn(d) : 0.75;
   const link = g.append("g").selectAll("line").data(edges).join("line")
-    .attr("stroke", (d) => d.kind === "admin" ? "#a855f7" : "#2d374a").attr("stroke-opacity", 0.75)
+    .attr("stroke", (d) => d.kind === "admin" ? "#a855f7" : "#2d374a").attr("stroke-opacity", baseOpacity)
     .attr("stroke-width", wfn || 1.2).attr("stroke-dasharray", (d) => d.kind === "admin" ? "4 3" : null);
   const node = g.append("g").selectAll("circle").data(nodes).join("circle")
     .attr("r", radius).attr("fill", color).attr("stroke", "#080a10").attr("stroke-width", 2).style("cursor", "grab")
@@ -393,6 +395,24 @@ function forceGraph(el, nodes, edges, { color, radius, width: wfn, label = (d) =
   const text = g.append("g").selectAll("text").data(nodes.filter((d) => label(d))).join("text")
     .text(label).attr("font-size", 10).attr("fill", "#9aa3b8").attr("dx", (d) => radius(d) + 4).attr("dy", 4)
     .style("pointer-events", "none");
+
+  if (highlight) {
+    // Hover a node to isolate its own connections: everything else fades out, so a
+    // single department's or identity's relationships can actually be pointed at and
+    // explained, instead of reading as one dense, undifferentiated hairball.
+    node.on("mouseover", (_, d) => {
+      const neighbours = new Set([d.id]);
+      edges.forEach((e) => { if (e.source.id === d.id) neighbours.add(e.target.id); if (e.target.id === d.id) neighbours.add(e.source.id); });
+      node.attr("opacity", (n) => neighbours.has(n.id) ? 1 : 0.12);
+      link.attr("stroke-opacity", (e) => (e.source.id === d.id || e.target.id === d.id) ? 0.95 : 0.04);
+      text.attr("opacity", (n) => neighbours.has(n.id) ? 1 : 0.08);
+    }).on("mouseout", () => {
+      node.attr("opacity", 1);
+      link.attr("stroke-opacity", baseOpacity);
+      text.attr("opacity", 1);
+    });
+  }
+
   sim.on("tick", () => {
     link.attr("x1", (d) => d.source.x).attr("y1", (d) => d.source.y).attr("x2", (d) => d.target.x).attr("y2", (d) => d.target.y);
     node.attr("cx", (d) => d.x).attr("cy", (d) => d.y);
@@ -406,8 +426,10 @@ async function loadGraph() {
   el.innerHTML = spinner("Building graph...");
   try {
     // Stratified sample across ALL risk levels (see /api/graph/overview): not just
-    // the worst identities, so the graph shows real color/edge-style variety.
-    const g = await api("/api/graph/overview?top_identities=100");
+    // the worst identities, so the graph shows real color/edge-style variety. Kept
+    // smaller than the max (60, not 100+) so the default view is still legible --
+    // hover isolates one node's connections regardless of count.
+    const g = await api("/api/graph/overview?top_identities=60");
     const deptEdges = g.edges.filter((e) => !e.kind);
     const maxW = Math.max(...deptEdges.map((e) => e.weight), 1);
     const risks = g.nodes.filter((n) => n.type === "department").map((n) => n.risk);
@@ -424,11 +446,16 @@ async function loadGraph() {
       radius: (d) => d.type === "department" ? 13 : d.type === "identity" ? 5 : 8,
       label: (d) => d.type === "identity" ? "" : d.label,
       width: (e) => e.kind ? 0.6 : 0.5 + 4 * e.weight / maxW,
+      // department<->system edges (the real org backbone) stay clearly visible;
+      // identity<->system edges start faint so the graph reads as structure, not
+      // noise, until you hover a node to pull its own links out of the crowd.
+      opacity: (e) => e.kind ? 0.22 : 0.65,
       dist: 150, charge: -300,
       ring: (d) => d.type === "department" ? 0.45 : d.type === "identity" ? 1.25 : 0.85 });
     const mixStr = Object.entries(g.level_mix || {}).map(([k, v]) => `${v} ${k}`).join(", ");
     $("graph-id-count").textContent = `${g.identity_count} identities shown (${mixStr}) of 10,000 total — `
-      + `a stratified sample across all risk levels, ranked by attack rank within each level.`;
+      + `a stratified sample across all risk levels, ranked by attack rank within each level. `
+      + `Hover any node to isolate its connections.`;
   } catch (e) { fail(el, e); }
 }
 
