@@ -12,16 +12,13 @@ call to the trained model - nothing is hard-coded in the UI.
     GET  /api/summary                 overview KPIs and distributions
     GET  /api/identities              search / filter / sort / paginate
     GET  /api/identity/<id>           full deep-dive, incl. LIVE SHAP
-    POST /api/whatif/<id>             LIVE re-prediction for edited posture
-    POST /api/remediate/<id>          apply a security action, re-score LIVE
-    GET  /api/graph/overview          department -> system access graph
+    POST /api/remediate/<id>          apply one security action, re-score LIVE
+    POST /api/remediate-all/<id>      best-first greedy Auto-Remediate-All
+    GET  /api/graph/overview          department -> system -> riskiest identities
     GET  /api/graph/identity/<id>     identity ego-network (blast radius)
     GET  /api/model-performance       metrics, CV, ablation, class weighting
     GET  /api/compliance              SOD + NIST/GDPR control gaps
     GET  /api/org                     department analytics + peer outliers
-    GET  /api/quiet-risk              cross-layer disagreement
-    GET  /api/remediation             fixed-budget remediation strategies
-    GET  /api/research                research-gap results
 
 Works fully offline: Chart.js and D3 are bundled in static/js.
 
@@ -46,7 +43,7 @@ for p in (SRC, SRC / "simulator", SRC / "graph_analysis"):
 from common import (  # noqa: E402
     PROJECT_ROOT, RAW, RISK_ORDER, add_derived_features, encode, risk_index
 )
-from interventions import ACTIONS, GRAPH_ACTIONS, graph_after_action  # noqa: E402
+from interventions import ACTIONS, GRAPH_ACTIONS, PRIV_DOWN, graph_after_action  # noqa: E402
 from killchain import kill_chain  # noqa: E402
 from reach import ReachModel  # noqa: E402
 
@@ -80,6 +77,14 @@ def rj(name):
 def rtext(name):
     p = REPORTS / name
     return p.read_text(encoding="utf-8") if p.exists() else ""
+
+
+def _asset_version(rel_path):
+    """File mtime as a cache-busting query-string version for static assets."""
+    try:
+        return int((Path(app.static_folder) / rel_path).stat().st_mtime)
+    except OSError:
+        return 0
 
 
 def load():
@@ -175,11 +180,40 @@ def killchain_row(iid, posture, graph=None):
             "reachable_critical": int(row["reachable_critical"])}
 
 
+# ── NIST/GDPR-style compliance controls, recomputed live after remediation ──
+CONTROL_WEIGHTS = {
+    "AC-2(3)_inactive_account": 1, "AC-2(2)_expired_temporary": 1, "AC-2(4)_unapproved_change": 1,
+    "AC-6_least_privilege": 2, "IA-2(1)_mfa_privileged": 2, "IA-2(2)_mfa_standard": 1,
+    "GDPR_Art32_processing": 2,
+}
+
+
+def controls_live(iid, after_row):
+    """Recompute which controls fail for a post-action feature row (dict-like)."""
+    privilege_level = after_row.get("privilege_level")
+    mfa = int(after_row.get("mfa_enabled"))
+    inactive_days = float(after_row.get("inactive_days"))
+    unapproved = float(after_row.get("unapproved_changes"))
+    failed = {
+        "AC-2(3)_inactive_account": inactive_days > 90,
+        "AC-2(2)_expired_temporary": inactive_days > 180,
+        "AC-2(4)_unapproved_change": unapproved > 0,
+        "AC-6_least_privilege": privilege_level == "admin",
+        "IA-2(1)_mfa_privileged": privilege_level in ("admin", "power-user") and mfa == 0,
+        "IA-2(2)_mfa_standard": privilege_level == "user" and mfa == 0,
+        "GDPR_Art32_processing": mfa == 0,
+    }
+    gap = sum(CONTROL_WEIGHTS[k] for k, v in failed.items() if v)
+    max_gap = sum(CONTROL_WEIGHTS.values())
+    score = round((1 - gap / max_gap) * 100, 1)
+    return {"compliance_score": score, "gap_count": int(sum(failed.values())), "failed": failed}
+
+
 # ───────────────────────────────── pages ─────────────────────────────────────
 
 @app.route("/")
 def index():
-    return render_template("index.html", missing=MISSING)
+    return render_template("index.html", missing=MISSING, asset_version=_asset_version)
 
 
 # ───────────────────────────────── API ───────────────────────────────────────
@@ -293,63 +327,6 @@ def api_identity(iid):
         "sod_violations": records(viol),
         "controls": controls,
         "monthly_signal": [float(v) for v in S["monthly"].loc[iid].values],
-        "whatif_defaults": {
-            "mfa_enabled": int(feat.iloc[0]["mfa_enabled"]),
-            "privilege_level": feat.iloc[0]["privilege_level"],
-            "inactive_days": int(feat.iloc[0]["inactive_days"]),
-            "n_systems": int(feat.iloc[0]["n_systems"]),
-            "unapproved_changes": int(feat.iloc[0]["unapproved_changes"]),
-        },
-    })
-
-
-@app.route("/api/whatif/<iid>", methods=["POST"])
-def api_whatif(iid):
-    iid = get_identity(iid)
-    try:
-        body = {k: (v if k == "privilege_level" else float(v)) for k, v in json_body().items()
-                if k in ("mfa_enabled", "privilege_level", "inactive_days", "n_systems",
-                         "unapproved_changes")}
-    except (TypeError, ValueError):
-        return jsonify({"error": "what-if values must be numbers"}), 400
-    if not all(np.isfinite(v) for k, v in body.items() if k != "privilege_level"):
-        return jsonify({"error": "what-if values must be finite numbers"}), 400
-    base = S["feat"].loc[[iid]].copy()
-    after = base.copy()
-    posture = {}
-    if "mfa_enabled" in body:
-        v = 1 if int(body["mfa_enabled"]) else 0
-        after["mfa_enabled"] = v
-        if v and base.iloc[0]["mfa_enabled"] == 0:
-            after["mfa_usage_rate"] = max(float(base.iloc[0]["mfa_usage_rate"]), 0.95)
-        posture["mfa_enabled"] = v
-    if body.get("privilege_level") in PRIVILEGES:
-        after["privilege_level"] = body["privilege_level"]
-        posture["privilege_level"] = body["privilege_level"]
-    for key, lo, hi in (("inactive_days", 0, 400), ("n_systems", 1, 15), ("unapproved_changes", 0, 50)):
-        if key in body:
-            v = int(min(max(body[key], lo), hi))
-            after[key] = v
-            if key != "n_systems":
-                posture[key] = v
-    p0, s0, c0 = predict(base)
-    p1, s1, c1 = predict(after)
-    graph = None
-    new_level = posture.get("privilege_level")
-    if new_level and new_level != base.iloc[0]["privilege_level"]:
-        rank = PRIVILEGES.index(new_level)
-        reach, admin, direct = S["rm"].reach(iid, privilege_level=new_level, max_rank=rank)
-        s = S["rm"].summarize(iid, reach, admin, direct)
-        graph = {"blast_radius_score": round(s["blast_radius_raw"] / S["raw_max"] * 100, 2),
-                 "reachable_systems": s["reachable_systems"],
-                 "reachable_critical": s["reachable_critical"], "reachable_high": s["reachable_high"]}
-    return jsonify({
-        "before": {"probabilities": p0, "risk_index": s0, "predicted_class": c0,
-                   "attack": killchain_row(iid, {})},
-        "after": {"probabilities": p1, "risk_index": s1, "predicted_class": c1,
-                  "attack": killchain_row(iid, posture, graph)},
-        "note": "n_systems changes the model features only; privilege changes also re-compute "
-                "graph reach (blast radius).",
     })
 
 
@@ -362,16 +339,17 @@ def api_remediate(iid):
         return jsonify({"error": f"unknown action {action}"}), 400
     p0, s0, c0 = predict(base)
     if action is None:
-        # Choose live: the applicable action with the largest predicted risk reduction
+        # Choose live: the applicable action with the largest predicted risk reduction,
+        # never one that would make risk worse.
         best = None
         for name, (fn, _, _) in ACTIONS.items():
             trial = base.copy()
             if bool(fn(trial).any()):
                 risk = predict(trial)[1]
-                if best is None or risk < best[1]:
+                if risk <= s0 + 1e-9 and (best is None or risk < best[1]):
                     best = (name, risk)
         if best is None:
-            return jsonify({"error": f"no security action changes anything for {iid}"}), 400
+            return jsonify({"error": f"no security action reduces risk for {iid}"}), 400
         action = best[0]
     after = base.copy()
     if not bool(ACTIONS[action][0](after).any()):
@@ -391,11 +369,94 @@ def api_remediate(iid):
     })
 
 
+@app.route("/api/remediate-all/<iid>", methods=["POST"])
+def api_remediate_all(iid):
+    """Best-first greedy: at every round, try ALL not-yet-applied actions fresh
+    against the CURRENT state, commit only the single best one, repeat. This
+    avoids path-dependency bugs where a fixed application order could wrongly
+    skip a genuinely helpful action because of its interaction with an
+    earlier, unrelated action."""
+    iid = get_identity(iid)
+    base = S["feat"].loc[[iid]].copy()
+    p0, s0, c0 = predict(base)
+
+    current = base.copy()
+    current_risk = s0
+    applied = []
+    remaining = list(ACTIONS.keys())
+    for _ in range(len(ACTIONS)):
+        best_name, best_trial, best_risk = None, None, current_risk
+        for name in remaining:
+            trial = current.copy()
+            fn = ACTIONS[name][0]
+            if not bool(fn(trial).any()):
+                continue
+            trial_risk = predict(trial)[1]
+            if trial_risk <= best_risk + 1e-9 and (best_name is None or trial_risk < best_risk):
+                best_name, best_trial, best_risk = name, trial, trial_risk
+        if best_name is None:
+            break
+        current, current_risk = best_trial, best_risk
+        applied.append(best_name)
+        remaining.remove(best_name)
+
+    if not applied:
+        return jsonify({"error": f"no combination of security actions reduces risk for {iid}"}), 400
+
+    p1, s1, c1 = predict(current)
+    posture = {k: current.iloc[0][k] for k in ("mfa_enabled", "privilege_level", "inactive_days",
+                                                "unapproved_changes")}
+    base_privilege = base.iloc[0]["privilege_level"]
+    graph = None
+    graph_actions_applied = [a for a in applied if a in GRAPH_ACTIONS]
+    if graph_actions_applied:
+        # Apply graph-affecting actions in the order they were accepted (privilege
+        # downgrade and footprint reduction compose: whichever ran last on the
+        # feature frame also determines the final graph state).
+        rm = S["rm"]
+        privilege_level = base_privilege
+        keep_systems = None
+        for a in graph_actions_applied:
+            if a == "DOWNGRADE_PRIVILEGE":
+                privilege_level = PRIV_DOWN[privilege_level]
+            elif a == "REDUCE_SYSTEM_FOOTPRINT":
+                keep_systems = rm.top_systems(iid, 3)
+        rank = {"user": 0, "power-user": 1, "admin": 2}[privilege_level]
+        reach, admin, direct = rm.reach(iid, privilege_level=privilege_level, max_rank=rank,
+                                        keep_systems=keep_systems)
+        s = rm.summarize(iid, reach, admin, direct)
+        graph = {"blast_radius_score": round(s["blast_radius_raw"] / S["raw_max"] * 100, 2),
+                 "reachable_systems": s["reachable_systems"], "reachable_critical": s["reachable_critical"],
+                 "reachable_high": s["reachable_high"]}
+
+    a0, a1 = killchain_row(iid, {}), killchain_row(iid, posture, graph)
+    before_ctrl = controls_live(iid, base.iloc[0])
+    after_ctrl = controls_live(iid, current.iloc[0])
+    blast0 = a0["blast_radius_score"]
+    blast1 = a1["blast_radius_score"]
+
+    return jsonify({
+        "actions_applied": applied,
+        "descriptions": {a: ACTIONS[a][2] for a in applied},
+        "before": {"risk_index": s0, "predicted_class": c0, "probabilities": p0, "attack": a0,
+                   "compliance_score": before_ctrl["compliance_score"], "gap_count": before_ctrl["gap_count"]},
+        "after": {"risk_index": s1, "predicted_class": c1, "probabilities": p1, "attack": a1,
+                  "compliance_score": after_ctrl["compliance_score"], "gap_count": after_ctrl["gap_count"]},
+        "risk_change": round(s1 - s0, 2),
+        "attack_risk_change": round(a1["expected_attack_risk"] - a0["expected_attack_risk"], 3),
+        "after_compliance_score": after_ctrl["compliance_score"],
+        "after_gap_count": after_ctrl["gap_count"],
+        "compliance_closed": before_ctrl["gap_count"] - after_ctrl["gap_count"],
+        "privileges_revoked": int("DOWNGRADE_PRIVILEGE" in applied),
+        "systems_hardened": int("REDUCE_SYSTEM_FOOTPRINT" in applied),
+        "blast_radius_pct_change": round(((blast1 - blast0) / blast0 * 100) if blast0 else 0.0, 1),
+    })
+
+
 @app.route("/api/graph/overview")
 def api_graph_overview():
     rm = S["rm"]
-    acc = rm.ok_access.merge(S["m"][["identity_id", "department"]].reset_index(drop=True),
-                             on="identity_id")
+    acc = rm.ok_access.merge(S["m"][["identity_id", "department"]].reset_index(drop=True), on="identity_id")
     e = acc.groupby(["department", "system_name"]).size().reset_index(name="weight")
     sens = dict(zip(rm.systems["system_name"], rm.systems["sensitivity"]))
     risk = S["m"].groupby("department")["xgb_risk_index"].mean()
@@ -405,7 +466,60 @@ def api_graph_overview():
               for s in sorted(e["system_name"].unique())]
     edges = [{"source": f"D:{d}", "target": f"S:{s}", "weight": int(w)}
              for d, s, w in e.itertuples(index=False)]
-    return jsonify({"nodes": nodes, "edges": edges})
+
+    top_n = int(request.args.get("top_identities", 100))
+    top_n = max(0, min(top_n, 500))
+    id_nodes, id_edges = [], []
+    level_mix = {}
+    if top_n:
+        # Stratified sample across BOTH risk level and privilege level, not just
+        # the worst identities. Sorting by attack_rank alone - even within one
+        # risk band - still returns only admins (privilege dominates blast
+        # radius regardless of behavioural risk), so the graph would still be
+        # all-admin / all-dashed-purple edges. Splitting each risk-level band
+        # further by privilege level gives genuine variety in BOTH node color
+        # (risk level) and edge style (admin vs regular access), while still
+        # ranking by attack_rank (the riskiest OF that risk/privilege cell)
+        # within each cell so the sample stays meaningful, not random.
+        m = S["m"]
+        present_levels = [lvl for lvl in RISK_ORDER if (m["xgb_risk_level_pred"] == lvl).any()]
+        base_share = top_n // len(present_levels)
+        extra = top_n - base_share * len(present_levels)
+        privilege_levels = ["admin", "power-user", "user"]
+        picks = []
+        for i, lvl in enumerate(present_levels):
+            band_n = base_share + (1 if i < extra else 0)
+            band_all = m[m["xgb_risk_level_pred"] == lvl]
+            present_priv = [p for p in privilege_levels if (band_all["privilege_level"] == p).any()]
+            p_share = band_n // len(present_priv)
+            p_extra = band_n - p_share * len(present_priv)
+            got = 0
+            for j, priv in enumerate(present_priv):
+                n = p_share + (1 if j < p_extra else 0)
+                cell = band_all[band_all["privilege_level"] == priv].sort_values("attack_rank").head(n)
+                picks.append(cell)
+                got += len(cell)
+            level_mix[lvl] = got
+        top = pd.concat(picks)
+
+        for row in top.itertuples():
+            iid = row.identity_id
+            held = rm.held_by_id.get(iid, {})
+            admin_systems = {s for s, r in held.items() if r == 2}
+            if rm.privilege.get(iid) == "admin":
+                admin_systems |= rm.sys_touched.get(iid, set())
+            id_nodes.append({"id": f"I:{iid}", "label": iid, "type": "identity",
+                             "risk": round(float(row.xgb_risk_index), 1),
+                             "risk_level": row.xgb_risk_level_pred,
+                             "department": row.department, "privilege_level": row.privilege_level})
+            for sys_name in sorted(rm.sys_touched.get(iid, ())):
+                id_edges.append({"source": f"I:{iid}", "target": f"S:{sys_name}",
+                                 "kind": "admin" if sys_name in admin_systems else "access"})
+        nodes += id_nodes
+        edges += id_edges
+    return jsonify({"nodes": nodes, "edges": edges,
+                    "identity_count": len(id_nodes), "top_identities_requested": top_n,
+                    "level_mix": level_mix})
 
 
 @app.route("/api/graph/identity/<iid>")
@@ -414,17 +528,48 @@ def api_graph_identity(iid):
     rm = S["rm"]
     reach, admin_systems, direct = rm.reach(iid)
     sens_rank = {"critical": 3, "high": 2, "medium": 1, "low": 0}
-    shown = sorted(direct, key=lambda x: (-sens_rank[rm.res_sens[x]], x))[:30]
+    # Sample from the FULL reach set (not just directly-accessed resources), so
+    # admin/power-user-reachable resources - the ones DOWNGRADE_PRIVILEGE and
+    # REDUCE_SYSTEM_FOOTPRINT actually revoke - can appear in the visualization.
+    shown = sorted(reach, key=lambda x: (-sens_rank[rm.res_sens[x]], x))[:30]
     systems = sorted({rm.res_system[x] for x in shown} | admin_systems)
     nodes = [{"id": iid, "label": iid, "type": "identity"}]
     nodes += [{"id": f"S:{s}", "label": s, "type": "system", "admin": s in admin_systems} for s in systems]
     nodes += [{"id": f"R:{x}", "label": x, "type": "resource", "sensitivity": rm.res_sens[x]} for x in shown]
-    edges = [{"source": iid, "target": f"R:{x}", "kind": "accessed"} for x in shown]
+    edges = [{"source": iid, "target": f"R:{x}", "kind": "accessed" if x in direct else "reachable"}
+             for x in shown]
     edges += [{"source": f"R:{x}", "target": f"S:{rm.res_system[x]}", "kind": "part_of"} for x in shown]
     edges += [{"source": iid, "target": f"S:{s}", "kind": "admin"} for s in sorted(admin_systems)]
     s = rm.summarize(iid, reach, admin_systems, direct)
-    return jsonify({"nodes": nodes, "edges": edges, "summary": s,
-                    "shown_resources": len(shown), "direct_resources": len(direct)})
+    s["blast_radius_score"] = round(s["blast_radius_raw"] / S["raw_max"] * 100, 2)
+    resp = {"nodes": nodes, "edges": edges, "summary": s,
+            "shown_resources": len(shown), "direct_resources": len(direct)}
+
+    action_param = request.args.get("after", "")
+    action_names = [a.strip() for a in action_param.split(",") if a.strip() in GRAPH_ACTIONS]
+    if action_names:
+        privilege_level = rm.privilege[iid]
+        keep_systems = None
+        for action in action_names:
+            if action == "DOWNGRADE_PRIVILEGE":
+                privilege_level = PRIV_DOWN[privilege_level]
+            elif action == "REDUCE_SYSTEM_FOOTPRINT":
+                keep_systems = rm.top_systems(iid, 3)
+        rank = {"user": 0, "power-user": 1, "admin": 2}[privilege_level]
+        reach2, admin2, direct2 = rm.reach(iid, privilege_level=privilege_level, max_rank=rank,
+                                           keep_systems=keep_systems)
+        s2 = rm.summarize(iid, reach2, admin2, direct2)
+        systems2 = {rm.res_system[x] for x in reach2} | admin2
+        resp["after"] = {
+            "blast_radius_score": round(s2["blast_radius_raw"] / S["raw_max"] * 100, 2),
+            "reachable_resources": s2["reachable_resources"],
+            "reachable_critical": s2["reachable_critical"],
+            "reachable_high": s2["reachable_high"],
+            "kept_resource_ids": [x for x in shown if x in reach2],
+            "kept_systems": [f"S:{sys}" for sys in systems if sys in systems2],
+            "kept_admin_systems": [f"S:{sys}" for sys in admin_systems if sys in admin2],
+        }
+    return jsonify(resp)
 
 
 @app.route("/api/model-performance")
@@ -473,51 +618,6 @@ def api_org():
     peers = pd.read_csv(REPORTS / "department_peer_outliers.csv").head(20)
     return jsonify({"departments": records(d), "peer_outliers": records(peers),
                     "metrics": rj("phase8c_metrics.json")})
-
-
-@app.route("/api/quiet-risk")
-def api_quiet_risk():
-    q = S["m"][S["m"]["quadrant"] == "QUIET_RISK"].sort_values("disagreement_score", ascending=False)
-    # Fixed-seed sample for the behavioural-vs-structural scatter plot
-    sample = S["m"].sample(n=min(2000, len(S["m"])), random_state=42)
-    return jsonify({"metrics": rj("quiet_risk_metrics.json"),
-                    "scatter": records(sample[["identity_id", "behavioural_pct", "structural_pct",
-                                               "quadrant"]]),
-                    "top": records(q.head(25)[["identity_id", "department", "privilege_level",
-                                               "mfa_enabled", "xgb_risk_level_pred", "xgb_risk_index",
-                                               "blast_radius_score", "sod_severity_score", "sod_rules",
-                                               "compliance_score", "disagreement_score"]])})
-
-
-@app.route("/api/remediation")
-def api_remediation():
-    plan = pd.read_csv(REPORTS / "remediation_plan.csv")
-    metrics = rj("remediation_optimizer_metrics.json")
-    # Same order as metrics["strategies"], so cards, charts and tables line up
-    top = [{"strategy": st["strategy"],
-            "rows": records(plan[plan["strategy"] == st["strategy"]].head(10)[
-                ["identity_id", "action", "risk_reduction", "ear_reduction", "critical_paths_removed",
-                 "quadrant"]])} for st in metrics["strategies"]]
-    return jsonify({"metrics": metrics, "top_by_strategy": top,
-                    "summary_text": rtext("remediation_optimizer_summary.txt")})
-
-
-@app.route("/api/research")
-def api_research():
-    return jsonify({
-        "fusion": rj("risk_fusion_metrics.json"),
-        "fidelity": rj("explanation_fidelity_metrics.json"),
-        "graph": rj("graph_structural_metrics.json"),
-        "temporal": rj("phase4_metrics.json"),
-        "counterfactual": rj("phase6_metrics.json"),
-        "attack": rj("phase7_metrics.json"),
-        "texts": {k: rtext(v) for k, v in {
-            "Risk fusion": "risk_fusion_summary.txt",
-            "Explanation fidelity": "explanation_fidelity_summary.txt",
-            "Graph-structural anomalies": "graph_structural_summary.txt",
-            "Temporal trajectory": "phase4_temporal_summary.txt",
-            "Model validation": "model_validation_summary.txt"}.items()},
-    })
 
 
 if __name__ == "__main__":

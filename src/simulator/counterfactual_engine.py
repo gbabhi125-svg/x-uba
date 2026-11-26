@@ -72,8 +72,6 @@ print(f"\n[OK] {len(base)} identities predicted HIGH/CRITICAL; mean baseline ris
 
 out = pd.DataFrame({"identity_id": base["identity_id"], "baseline_risk": baseline.round(2),
                     "baseline_band": risk_band(baseline)})
-combined = base.copy()
-combined_applies = np.zeros(len(base), dtype=bool)
 action_stats = []
 for name, (fn, _, _) in ACTIONS.items():
     d = base.copy()
@@ -81,8 +79,6 @@ for name, (fn, _, _) in ACTIONS.items():
     after = score(d)
     delta = np.where(applies, after - baseline, np.nan)
     out[f"delta_{name}"] = np.round(delta, 2)
-    fn(combined)
-    combined_applies |= applies
     action_stats.append({
         "action": name,
         "applicable_identities": int(applies.sum()),
@@ -90,16 +86,34 @@ for name, (fn, _, _) in ACTIONS.items():
         "mean_reduction_over_all_targets": round(float(-np.nan_to_num(delta).mean()), 2),
     })
 
-after_combined = score(combined)
+# COMBINED: risk-aware - an action is kept only if, applied on top of everything
+# already accepted, it does not increase the running risk (never a worse combined
+# state than applying nothing further).
+combined = base.copy()
+combined_applies = np.zeros(len(base), dtype=bool)
+running_risk = baseline.copy()
+for name, (fn, _, _) in ACTIONS.items():
+    trial = combined.copy()
+    applies = fn(trial).values
+    trial_risk = score(trial)
+    accept = applies & (trial_risk <= running_risk + 1e-9)
+    combined.loc[accept] = trial.loc[accept]
+    running_risk = np.where(accept, trial_risk, running_risk)
+    combined_applies |= accept
+
+after_combined = running_risk
 out["delta_COMBINED"] = np.where(combined_applies, after_combined - baseline, np.nan).round(2)
 out["risk_after_combined"] = np.where(combined_applies, after_combined, baseline).round(2)
 out["band_after_combined"] = risk_band(out["risk_after_combined"])
 
 delta_cols = [f"delta_{a}" for a in ACTIONS]
-best_delta = out[delta_cols].min(axis=1, skipna=True)
-has_action = out[delta_cols].notna().any(axis=1)
+# best_action only ever considers genuinely helpful actions (delta < 0); an
+# action that applies but increases risk is never labeled "best".
+improving = out[delta_cols].where(out[delta_cols] < 0)
+best_delta = improving.min(axis=1, skipna=True)
+has_action = improving.notna().any(axis=1)
 out["best_action"] = np.where(
-    has_action, out[delta_cols].fillna(np.inf).idxmin(axis=1).str.replace("delta_", "", regex=False),
+    has_action, improving.fillna(np.inf).idxmin(axis=1).str.replace("delta_", "", regex=False),
     "NONE")
 out["best_action_reduction"] = np.where(has_action, -best_delta, 0).round(2)
 out["risk_after_best_action"] = (out["baseline_risk"] - out["best_action_reduction"]).round(2)

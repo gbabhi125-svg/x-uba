@@ -50,6 +50,14 @@ def revoke_unapproved(d):
     return applies
 
 
+def throttle_access_volume(d):
+    applies = (d["login_count"] > 30) | (d["resource_count"] > 15) | (d["access_count"] > 15)
+    d.loc[applies, "login_count"] = np.minimum(d.loc[applies, "login_count"], 30)
+    d.loc[applies, "resource_count"] = np.minimum(d.loc[applies, "resource_count"], 15)
+    d.loc[applies, "access_count"] = np.minimum(d.loc[applies, "access_count"], 15)
+    return applies
+
+
 # name -> (function, model features the action changes, plain-English description)
 ACTIONS = {
     "ENFORCE_MFA": (enforce_mfa, ["mfa_enabled", "mfa_usage_rate"],
@@ -63,6 +71,9 @@ ACTIONS = {
                                 "Trim access to at most 3 systems"),
     "REVOKE_UNAPPROVED": (revoke_unapproved, ["unapproved_changes"],
                           "Roll back unapproved privilege changes"),
+    "THROTTLE_ACCESS_VOLUME": (throttle_access_volume, ["login_count", "resource_count", "access_count"],
+                               "Cap excessive login/resource/access volume (logins<=30, "
+                               "resources<=15, access events<=15)"),
 }
 
 

@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>X-UBA | Identity Risk Intelligence</title>
-<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}?v={{ asset_version('css/app.css') }}">
 <script src="{{ url_for('static', filename='js/chart.umd.min.js') }}"></script>
 <script src="{{ url_for('static', filename='js/d3.min.js') }}"></script>
 </head>
@@ -20,6 +20,7 @@
   </div>
   <div class="live-pill"><span class="live-dot"></span><span id="live-text">Models loaded</span></div>
 </header>
+<div class="ticker" id="ticker"><span class="dot"></span><span id="ticker-text">Loading live posture&hellip;</span></div>
 
 {% if missing %}
 <div class="banner">
@@ -37,15 +38,38 @@
     <button class="tab" data-page="performance">Model Performance</button>
     <button class="tab" data-page="compliance">Compliance &amp; Policy</button>
     <button class="tab" data-page="org">Organization</button>
-    <button class="tab" data-page="quietrisk">Quiet Risk<span class="tag">NEW</span></button>
-    <button class="tab" data-page="remediation">Remediation Optimizer<span class="tag">NEW</span></button>
-    <button class="tab" data-page="research">Research Results</button>
     <div class="tab-indicator" id="tab-indicator"></div>
   </div>
 </nav>
 
 <!-- ═══════════ OVERVIEW ═══════════ -->
 <section class="page active" id="page-overview">
+  <div class="hero">
+    <div class="hero-grid"></div>
+    <div class="hero-top">
+      <div class="hero-copy">
+        <span class="hero-eyebrow"><span class="live-dot"></span> Identity threat posture &middot; live models</span>
+        <h1>Explainable AI-Based Risk and Identity for User Behaviour Analysis System(X-UBA)</h1>
+        <div class="hero-cta">
+          <button id="hero-remediate-top" class="hero-btn primary">&#9889; Open top attack target</button>
+          <button class="hero-btn ghost" data-page="explorer">Browse identities &rarr;</button>
+        </div>
+      </div>
+      <div class="hero-ring">
+        <svg width="164" height="164" viewBox="0 0 164 164">
+          <defs><linearGradient id="heroGrad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#a855f7"/><stop offset="1" stop-color="#6366f1"/></linearGradient></defs>
+          <circle cx="82" cy="82" r="66" fill="none" stroke="rgba(255,255,255,.12)" stroke-width="11"/>
+          <circle id="hero-arc" cx="82" cy="82" r="66" fill="none" stroke="url(#heroGrad)" stroke-width="11"
+            stroke-linecap="round" stroke-dasharray="415" stroke-dashoffset="415" transform="rotate(-90 82 82)"
+            style="transition:stroke-dashoffset 1.2s cubic-bezier(.16,1,.3,1)"/>
+          <text id="hero-score" x="82" y="86" text-anchor="middle" fill="#fff" font-size="34" font-weight="900">&mdash;</text>
+          <text x="82" y="105" text-anchor="middle" fill="#c9cfe8" font-size="9" letter-spacing="1.5">AVG RISK INDEX</text>
+        </svg>
+      </div>
+    </div>
+  </div>
+
   <div class="page-head">
     <h2 class="section-title">Executive Overview</h2>
     <p class="section-sub">Organisation-wide identity risk posture from 6 heterogeneous telemetry tables
@@ -119,22 +143,27 @@
   </div>
   <div class="grid grid-2">
     <div class="card">
-      <div class="card-title">Organisation access graph <small>department &rarr; system, edge width = access volume</small></div>
+      <div class="card-title">Organisation access graph <small>department &rarr; system &rarr; sampled identities (mixed risk), edge width = access volume</small></div>
       <div class="graph-canvas" id="graph-overview"></div>
+      <div class="note" id="graph-id-count" style="margin-top:4px"></div>
       <div class="legend"><span><i style="background:#6366f1"></i>Department (shade = avg risk)</span>
-        <span><i style="background:#f43f5e"></i>Critical system</span><span><i style="background:#f59e0b"></i>High</span>
-        <span><i style="background:#3b82f6"></i>Medium</span><span><i style="background:#10d97a"></i>Low</span></div>
+        <span><i style="background:#f43f5e"></i>Critical system / CRITICAL identity</span><span><i style="background:#f59e0b"></i>High</span>
+        <span><i style="background:#3b82f6"></i>Medium</span><span><i style="background:#10d97a"></i>Low</span>
+        <span><i style="background:#a855f7"></i>Admin-rights access (dashed)</span></div>
     </div>
     <div class="card">
       <div class="card-title">Identity ego-network <small>what an attacker reaches from this account</small></div>
       <form class="filters" id="graph-form">
         <input type="text" id="graph-id" placeholder="Identity ID, e.g. U05473" aria-label="Identity ID">
         <button type="submit">Show network</button>
+        <button type="button" class="go" id="graph-remediate" disabled>&#9889; Remediate &amp; shrink blast radius</button>
       </form>
       <div class="graph-canvas" id="graph-identity"><div class="loading">Enter an identity ID</div></div>
+      <div id="graph-remediate-result"></div>
       <div class="chips" id="graph-chips"></div>
       <div class="legend"><span><i style="background:#f43f5e"></i>Identity</span><span><i style="background:#a855f7"></i>System (admin rights)</span>
-        <span><i style="background:#10d97a"></i>System</span><span><i style="background:#f59e0b"></i>Resource (colour = sensitivity)</span></div>
+        <span><i style="background:#10d97a"></i>System</span><span><i style="background:#f59e0b"></i>Resource (colour = sensitivity)</span>
+        <span><i style="background:#3d4459"></i>Revoked by remediation</span></div>
     </div>
   </div>
 </section>
@@ -205,63 +234,6 @@
   </div>
 </section>
 
-<!-- ═══════════ QUIET RISK ═══════════ -->
-<section class="page" id="page-quietrisk">
-  <div class="page-head">
-    <h2 class="section-title">Quiet Risk &mdash; Cross-Layer Disagreement<span class="tag">NOVEL</span></h2>
-    <p class="section-sub">Behavioural layer (what an identity does) versus structural layer (what it could do: blast radius,
-      SoD severity, compliance gaps). <b>Quiet risk</b> = behaviourally unremarkable but structurally in the top 20% &mdash;
-      accounts a behaviour-only UEBA system would rank as safe.</p>
-  </div>
-  <div class="grid grid-4" id="quadrant-kpis"></div>
-  <div class="grid grid-2 mt">
-    <div class="card"><div class="card-title">Behavioural vs structural percentile <small>2,000-identity sample</small></div>
-      <div class="chart-box tall"><canvas id="chart-quadrants"></canvas></div></div>
-    <div class="card"><div class="card-title">Why they are risky <small>policy breaches among quiet-risk identities</small></div>
-      <div id="quiet-rules"></div><div class="note" id="quiet-note"></div></div>
-  </div>
-  <div class="card mt"><div class="card-title">Top quiet-risk identities <small>ranked by disagreement score</small></div>
-    <div class="table-wrap"><table><thead><tr><th>Identity</th><th>Department</th><th>Privilege</th><th>MFA</th>
-      <th>Model level</th><th class="n">Blast</th><th class="n">SoD sev.</th><th>Rules</th><th class="n">Compliance</th>
-      <th class="n">Disagreement</th></tr></thead><tbody id="quiet-table"></tbody></table></div></div>
-</section>
-
-<!-- ═══════════ REMEDIATION ═══════════ -->
-<section class="page" id="page-remediation">
-  <div class="page-head">
-    <h2 class="section-title">Graph-Aware Remediation Optimizer<span class="tag">NOVEL</span></h2>
-    <p class="section-sub">A team can fix 200 identities per cycle. Which 200? <b>Naive</b> ranks by the behavioural model's
-      predicted risk reduction; <b>impact-aware</b> ranks by expected attack risk removed, with blast radius re-computed on the
-      privilege graph after each action; <b>balanced</b> weighs both equally.</p>
-  </div>
-  <div class="grid grid-3" id="strategy-cards"></div>
-  <div class="grid grid-3 mt">
-    <div class="card"><div class="card-title">Model-risk reduction</div><div class="chart-box short"><canvas id="chart-rem-risk"></canvas></div></div>
-    <div class="card"><div class="card-title">Expected attack risk removed</div><div class="chart-box short"><canvas id="chart-rem-ear"></canvas></div></div>
-    <div class="card"><div class="card-title">Critical-resource paths removed</div><div class="chart-box short"><canvas id="chart-rem-crit"></canvas></div></div>
-  </div>
-  <div class="grid grid-3 mt" id="strategy-tables"></div>
-  <div class="card mt"><div class="card-title">Method and full numbers</div><pre class="summary-text" id="rem-summary"></pre></div>
-</section>
-
-<!-- ═══════════ RESEARCH ═══════════ -->
-<section class="page" id="page-research">
-  <div class="page-head">
-    <h2 class="section-title">Research Results</h2>
-    <p class="section-sub">The three literature-grounded research gaps plus the explanation-action check. All numbers are read
-      from the pipeline's report files; negative results are reported as they are.</p>
-  </div>
-  <div class="grid grid-4" id="research-hero"></div>
-  <div class="grid grid-2 mt">
-    <div class="card"><div class="card-title">Gap 1 &mdash; Multi-signal risk fusion <small>held-out test, thresholds tuned on train</small></div>
-      <div class="table-wrap"><table><thead><tr><th>Signal</th><th class="n">Precision</th><th class="n">Recall</th><th class="n">F1</th>
-        <th class="n">ROC-AUC</th></tr></thead><tbody id="fusion-table"></tbody></table></div><div class="note" id="fusion-note"></div></div>
-    <div class="card"><div class="card-title">Gap 2 &mdash; SHAP fidelity curve <small>probability drop when features are removed</small></div>
-      <div class="chart-box"><canvas id="chart-fidelity"></canvas></div></div>
-  </div>
-  <div class="grid grid-2 mt" id="research-texts"></div>
-</section>
-
 <!-- ═══════════ IDENTITY DEEP-DIVE ═══════════ -->
 <div class="modal-overlay" id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
   <div class="modal">
@@ -273,7 +245,7 @@
   </div>
 </div>
 
-<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+<script src="{{ url_for('static', filename='js/app.js') }}?v={{ asset_version('js/app.js') }}"></script>
 {% endif %}
 </body>
 </html>

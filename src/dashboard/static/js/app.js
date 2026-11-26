@@ -4,9 +4,8 @@
 
 const RISK_ORDER = ["LOW", "MEDIUM", "HIGH", "CRITICAL"];
 const RISK_COLORS = { CRITICAL: "#f43f5e", HIGH: "#f59e0b", MEDIUM: "#3b82f6", LOW: "#10d97a" };
-const QUAD_COLORS = { QUIET_RISK: "#a855f7", CONSENSUS_RISK: "#f43f5e", NOISY_BENIGN: "#f59e0b", CONSENSUS_BENIGN: "#10d97a" };
 const SENS_COLORS = { critical: "#f43f5e", high: "#f59e0b", medium: "#3b82f6", low: "#10d97a" };
-const STRAT_COLORS = ["#5b6478", "#a855f7", "#6366f1"];
+const GRAPH_ACTIONS = ["DOWNGRADE_PRIVILEGE", "REDUCE_SYSTEM_FOOTPRINT"];
 
 /* ── helpers ── */
 const $ = (id) => document.getElementById(id);
@@ -81,6 +80,7 @@ function showPage(page) {
   try { history.replaceState(null, "", "#" + page); } catch (e) { /* file:// etc. */ }
 }
 document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => showPage(t.dataset.page)));
+document.querySelectorAll("[data-page]:not(.tab)").forEach((t) => t.addEventListener("click", () => showPage(t.dataset.page)));
 window.addEventListener("resize", () => positionIndicator(document.querySelector(".tab.active")));
 
 function animateCount(el, target, decimals = 0, suffix = "") {
@@ -101,12 +101,34 @@ function renderKpis(el, items) {
   el.querySelectorAll(".value[data-v]").forEach((v) => animateCount(v, +v.dataset.v, +v.dataset.d, v.dataset.s));
 }
 
+/* ═════════════ LIVE TICKER ═════════════ */
+async function loadTicker() {
+  try {
+    const s = await api("/api/summary");
+    $("ticker-text").innerHTML = `<b>${s.total_identities.toLocaleString()}</b> identities scanned &middot;
+      <b style="color:#fda4af">${int(s.risk_distribution.CRITICAL)}</b> critical &middot;
+      <b style="color:#d8b4fe">${int(s.quiet_risk_count)}</b> quiet-risk &middot;
+      detection time <s style="color:#8a93a6">3&ndash;6 weeks</s> &rarr; <b style="color:#6ee7b7">&lt; 1 min</b>`;
+  } catch (e) { /* ticker is decorative; ignore failures */ }
+}
+
 /* ═════════════ OVERVIEW ═════════════ */
 async function loadOverview() {
   try {
     const s = await api("/api/summary");
     const n = s.total_identities;
     $("live-text").textContent = `${n.toLocaleString()} identities · models loaded`;
+
+    // hero (avg risk index across identities: fused score has no per-identity avg
+    // exposed in /api/summary, so we approximate the ring from the risk-level mix)
+    const mix = { CRITICAL: 85, HIGH: 55, MEDIUM: 30, LOW: 10 };
+    const heroAvg = RISK_ORDER.reduce((sum, k) => sum + (s.risk_distribution[k] || 0) * mix[k], 0) / n;
+    animateCount($("hero-score"), heroAvg, 0);
+    $("hero-arc").style.strokeDashoffset = 415 - (415 * Math.min(100, heroAvg) / 100);
+    if (s.top_targets[0]) {
+      $("hero-remediate-top").onclick = () => openIdentity(s.top_targets[0].identity_id);
+    }
+
     renderKpis($("kpi-row"), [
       kpi("blue", "Identities monitored", n, "480k telemetry events"),
       kpi("red", "Predicted critical", s.risk_distribution.CRITICAL, `${pct(s.risk_distribution.CRITICAL / n)} of the estate`),
@@ -190,24 +212,14 @@ function probBars(probs) {
     <div class="bar-track"><div class="bar-fill" style="width:${probs[k] * 100}%;background:${RISK_COLORS[k]}"></div></div>
     <div class="bar-value">${pct(probs[k], 0)}</div></div>`).join("");
 }
-function chainHtml(a) {
-  const st = [["Initial access", a.p_initial_access], ["Privilege escalation", a.p_privilege_escalation],
-    ["Lateral movement", a.p_lateral_movement], ["Data impact", a.p_data_impact]];
-  return `<div class="chain">${st.map(([t, p], i) => `<div class="step"><div class="t">${i + 1}. ${t}</div>
-    <div class="p">${pct(p, 0)}</div></div>`).join("")}
-    <div class="step total"><div class="t">End-to-end likelihood</div><div class="p">${pct(a.attack_likelihood, 1)}</div></div></div>`;
-}
-function beforeAfter(b, a, title) {
-  const d = a.risk_index - b.risk_index;
-  const ear = a.attack.expected_attack_risk - b.attack.expected_attack_risk;
-  return `<div class="ba">
-    <div class="col"><div class="t">Before</div><div class="big" style="color:${RISK_COLORS[b.predicted_class]}">${fmt(b.risk_index, 0)}</div>${badge(b.predicted_class)}</div>
-    <div class="arrow">&rarr;</div>
-    <div class="col"><div class="t">After</div><div class="big" style="color:${RISK_COLORS[a.predicted_class]}">${fmt(a.risk_index, 0)}</div>${badge(a.predicted_class)}</div>
-    <div class="col"><div class="t">Risk change</div><div class="big" style="color:${d < 0 ? "#6ee7b7" : "#8a93a6"}">${d > 0 ? "+" : ""}${fmt(d, 1)}</div></div>
-    <div class="col"><div class="t">Attack risk</div><div class="big" style="font-size:18px">${fmt(b.attack.expected_attack_risk, 2)} &rarr; ${fmt(a.attack.expected_attack_risk, 2)}</div>
-      <div class="note" style="margin:0">${ear < 0 ? "reduced" : "unchanged"} · blast ${fmt(b.attack.blast_radius_score, 0)} &rarr; ${fmt(a.attack.blast_radius_score, 0)}</div></div>
-  </div>${title ? `<div class="note">${title}</div>` : ""}`;
+function flashTile(id) {
+  const el = $(id);
+  if (!el) return;
+  const card = el.closest(".tile");
+  if (!card) return;
+  card.classList.remove("updated");
+  void card.offsetWidth; // restart animation
+  card.classList.add("updated");
 }
 
 async function openIdentity(id) {
@@ -223,19 +235,20 @@ async function openIdentity(id) {
   $("modal-sub").textContent = `${d.department} · ${d.job_title} · ${d.privilege_level} · MFA ${d.mfa_enabled ? "on" : "OFF"} · inactive ${d.inactive_days} days` +
     (d.is_contractor ? (d.is_contractor_expired ? " · contractor (EXPIRED)" : " · contractor") : "") + (d.is_service ? " · service account" : "");
   const smax = Math.max(...d.shap_live.map((f) => Math.abs(f.shap)), 1e-9);
-  const w = d.whatif_defaults;
   const month = d.monthly_signal;
+  const belowFifty = d.xgb_risk_index < 50;
   $("modal-body").innerHTML = `
   <div class="grid grid-6" style="margin-bottom:14px">
-    ${[["Risk (cross-validated)", fmt(d.xgb_risk_index), "0-100 risk index"], ["Fused score", fmt(d.fused_risk_score), "4-signal fusion"],
-      ["Blast radius", fmt(d.blast_radius_score), `${d.reachable_resources} resources · ${d.reachable_critical} critical`],
-      ["Attack rank", `#${int(d.attack_rank)}`, `expected risk ${fmt(d.expected_attack_risk, 2)}`],
-      ["Compliance", fmt(d.compliance_score, 0), `${d.gap_count} control gap(s)`],
-      ["SoD violations", d.sod_violation_count, `severity ${d.sod_severity_score}`]]
-      .map(([t, v, s]) => `<div class="panel-mini tile"><div class="panel-mini-title">${t}</div><div class="v">${v}</div><div class="s">${esc(s)}</div></div>`).join("")}
+    <div class="panel-mini tile"><div class="panel-mini-title">Risk (cross-validated)</div><div class="v" id="tile-risk-v">${fmt(d.xgb_risk_index)}</div><div class="s" id="tile-risk-s">0-100 risk index</div></div>
+    <div class="panel-mini tile"><div class="panel-mini-title">Fused score</div><div class="v" id="tile-fused-v">${fmt(d.fused_risk_score)}</div><div class="s" id="tile-fused-s">4-signal fusion (pre-remediation)</div></div>
+    <div class="panel-mini tile"><div class="panel-mini-title">Blast radius</div><div class="v" id="tile-blast-v">${belowFifty ? "&mdash;" : fmt(d.blast_radius_score)}</div>
+      <div class="s" id="tile-blast-s">${belowFifty ? "not computed below risk 50" : `${d.reachable_resources} resources · ${d.reachable_critical} critical`}</div></div>
+    <div class="panel-mini tile"><div class="panel-mini-title">Attack rank</div><div class="v" id="tile-attack-v">#${int(d.attack_rank)}</div><div class="s" id="tile-attack-s">expected risk ${fmt(d.expected_attack_risk, 2)} (pre-remediation)</div></div>
+    <div class="panel-mini tile"><div class="panel-mini-title">Compliance</div><div class="v" id="tile-compliance-v">${fmt(d.compliance_score, 0)}</div><div class="s" id="tile-compliance-s">${d.gap_count} control gap(s)</div></div>
+    <div class="panel-mini tile"><div class="panel-mini-title">SoD violations</div><div class="v" id="tile-sod-v">${d.sod_violation_count}</div><div class="s" id="tile-sod-s">severity ${d.sod_severity_score} (pre-remediation)</div></div>
   </div>
   <div class="grid grid-2">
-    <div class="panel-mini"><div class="panel-mini-title"><span>WHY &mdash; live SHAP (deployed model, class ${esc(d.live.predicted_class)})</span></div>
+    <div class="panel-mini"><div class="panel-mini-title"><span>WHY — live SHAP (deployed model, class ${esc(d.live.predicted_class)})</span></div>
       ${d.shap_live.map((f) => `<div class="bar-row"><div class="bar-label" title="${esc(f.feature)}">${esc(f.feature)} = ${esc(f.value)}</div>
         <div class="bar-track"><div class="bar-fill" style="width:${Math.abs(f.shap) / smax * 100}%;background:${f.shap > 0 ? "#f43f5e" : "#10d97a"}"></div></div>
         <div class="bar-value" style="color:${f.shap > 0 ? "#fda4af" : "#6ee7b7"}">${f.shap > 0 ? "+" : ""}${fmt(f.shap, 3)}</div></div>`).join("")}
@@ -247,29 +260,9 @@ async function openIdentity(id) {
         <span class="chip">Trajectory: <b>${esc(d.trajectory)}</b></span>${d.early_warning ? `<span class="chip" style="color:#fda4af">EARLY WARNING</span>` : ""}</div>
       <div class="chart-box" style="height:110px;margin-top:10px"><canvas id="chart-monthly"></canvas></div></div>
   </div>
-  <div class="panel-mini mt"><div class="panel-mini-title"><span>WHAT &mdash; kill-chain simulation</span><span>IMPACT</span></div>
-    ${chainHtml(d)}
-    <div class="note">Attack path: <code>${esc(d.attack_path || "n/a")}</code> · reaches ${d.reachable_resources} resources on ${d.reachable_systems} systems
-      (${d.reachable_critical} critical, ${d.reachable_high} high) · <a href="#" id="to-graph">open in privilege graph &rarr;</a></div></div>
-  <div class="grid grid-2 mt">
-    <div class="panel-mini"><div class="panel-mini-title"><span>ACTION &mdash; what-if simulator (live model)</span></div>
-      <div class="form-row"><label><span>MFA</span><span id="wi-mfa-v"></span></label>
-        <select id="wi-mfa"><option value="1">Enabled</option><option value="0">Disabled</option></select></div>
-      <div class="form-row"><label><span>Privilege level</span><span id="wi-priv-v"></span></label>
-        <select id="wi-priv"><option>user</option><option>power-user</option><option>admin</option></select></div>
-      <div class="form-row"><label><span>Days inactive</span><span id="wi-inactive-v"></span></label><input type="range" id="wi-inactive" min="0" max="400" step="5"></div>
-      <div class="form-row"><label><span>Number of systems</span><span id="wi-systems-v"></span></label><input type="range" id="wi-systems" min="1" max="15" step="1"></div>
-      <div class="form-row"><label><span>Unapproved privilege changes</span><span id="wi-unapp-v"></span></label><input type="range" id="wi-unapp" min="0" max="10" step="1"></div>
-      <div style="display:flex;gap:8px"><button id="wi-run" style="flex:1">Recompute live prediction</button><button class="ghost" id="wi-reset">Reset</button></div>
-      <div id="wi-result"></div></div>
-    <div class="panel-mini"><div class="panel-mini-title"><span>Counterfactual actions (precomputed)</span></div>
-      ${d.counterfactual.length ? `<table><thead><tr><th>Action</th><th class="n">Risk change</th><th></th></tr></thead><tbody>
-        ${d.counterfactual.map((c) => `<tr><td title="${esc(c.description)}">${esc(nice(c.action))}<div class="note" style="margin:0">${esc(c.description)}</div></td>
-          <td class="n" style="color:${c.delta < 0 ? "#6ee7b7" : "#8a93a6"}">${c.delta > 0 ? "+" : ""}${fmt(c.delta)}</td>
-          <td><button class="ghost" data-act="${esc(c.action)}" style="padding:5px 10px">Apply</button></td></tr>`).join("")}</tbody></table>`
-        : `<div class="note">Not predicted HIGH/CRITICAL, so no precomputed plan. One-click remediation still picks the best action live.</div>`}
-      <button class="go" id="remediate" style="width:100%;margin-top:12px">&#9889; One-click remediate (best action)</button>
-      <div id="rem-result"></div></div>
+  <div class="panel-mini mt" style="text-align:center">
+    <button class="go" id="to-graph" style="font-size:15px;padding:14px 28px">&#9881; Open in Privilege Graph &rarr;</button>
+    <div class="note" style="margin-top:8px">See exactly what this identity can reach, and watch the graph shrink live when remediated.</div>
   </div>
   <div class="grid grid-2 mt">
     <div class="panel-mini"><div class="panel-mini-title"><span>Separation-of-duties violations</span></div>
@@ -280,6 +273,17 @@ async function openIdentity(id) {
       ${d.controls.map((c) => `<div class="ctrl"><span class="dot" style="background:${c.failed ? "#f43f5e" : "#10d97a"}"></span>${esc(nice(c.control))}
         <span style="margin-left:auto;color:${c.failed ? "#fda4af" : "#6ee7b7"}">${c.failed ? "GAP" : "OK"}</span></div>`).join("")}</div>
   </div>
+  <div class="panel-mini mt"><div class="panel-mini-title"><span>ACTION — remediation (live model)</span></div>
+    ${belowFifty
+      ? `<div class="note">Risk index is <b>${fmt(d.xgb_risk_index)}</b>, below the 50-point remediation threshold — no remediation is needed for this identity right now.</div>`
+      : `${d.counterfactual.length ? `<table><thead><tr><th>Action</th><th class="n">Risk change</th><th></th></tr></thead><tbody>
+          ${d.counterfactual.map((c) => `<tr><td title="${esc(c.description)}">${esc(nice(c.action))}<div class="note" style="margin:0">${esc(c.description)}</div></td>
+            <td class="n" style="color:${c.delta < 0 ? "#6ee7b7" : "#8a93a6"}">${c.delta > 0 ? "+" : ""}${fmt(c.delta)}</td>
+            <td><button class="ghost" data-act="${esc(c.action)}" style="padding:5px 10px">Apply</button></td></tr>`).join("")}</tbody></table>`
+          : `<div class="note">No precomputed plan, but Auto-Remediate-All still evaluates every action live.</div>`}
+        <button class="go" id="remediate-all" style="width:100%;margin-top:12px">&#9889; Auto-Remediate All (best-first)</button>
+        <div id="rem-result"></div>`}
+  </div>
   <div class="note mt">Ground truth (synthetic, used only for validation): ${esc(d.true_risk_level)} · ${esc(nice(d.true_threat_type))} ·
     anomaly ${d.true_is_anomaly ? "yes" : "no"} · ${esc(d.split)} set · JSON: <a href="/api/identity/${esc(d.identity_id)}" target="_blank">/api/identity/${esc(d.identity_id)}</a></div>`;
 
@@ -288,54 +292,81 @@ async function openIdentity(id) {
       fill: true, tension: .35, pointRadius: 2 }] },
     options: { plugins: { legend: { display: false } }, scales: axes({ x: { ticks: { font: { size: 9 } } }, y: { ticks: { font: { size: 9 } } } }) } });
 
-  const resetWhatIf = () => {
-    $("wi-mfa").value = String(w.mfa_enabled); $("wi-priv").value = w.privilege_level;
-    $("wi-inactive").value = w.inactive_days; $("wi-systems").value = w.n_systems; $("wi-unapp").value = Math.min(w.unapproved_changes, 10);
-    syncLabels(); $("wi-result").innerHTML = "";
-  };
-  const syncLabels = () => {
-    $("wi-mfa-v").textContent = $("wi-mfa").value === "1" ? "on" : "off";
-    $("wi-priv-v").textContent = $("wi-priv").value;
-    $("wi-inactive-v").textContent = $("wi-inactive").value;
-    $("wi-systems-v").textContent = $("wi-systems").value;
-    $("wi-unapp-v").textContent = $("wi-unapp").value;
-  };
-  ["wi-mfa", "wi-priv", "wi-inactive", "wi-systems", "wi-unapp"].forEach((k) => $(k).addEventListener("input", syncLabels));
-  resetWhatIf();
-  $("wi-reset").addEventListener("click", resetWhatIf);
-  $("wi-run").addEventListener("click", runWhatIf);
-  $("remediate").addEventListener("click", () => remediate(null));
-  document.querySelectorAll("#modal-body button[data-act]").forEach((b) => b.addEventListener("click", () => remediate(b.dataset.act)));
+  if (!belowFifty) {
+    const raBtn = $("remediate-all");
+    if (raBtn) raBtn.addEventListener("click", () => remediateAll());
+    document.querySelectorAll("#modal-body button[data-act]").forEach((b) => b.addEventListener("click", () => applyOne(b.dataset.act)));
+  }
   $("to-graph").addEventListener("click", (e) => { e.preventDefault(); closeModal(); showPage("graph"); $("graph-id").value = d.identity_id; loadEgo(d.identity_id); });
 }
 
-async function runWhatIf() {
-  const out = $("wi-result");
-  out.innerHTML = spinner("Re-scoring with the trained model...");
-  try {
-    const r = await post("/api/whatif/" + encodeURIComponent(current.identity_id), {
-      mfa_enabled: +$("wi-mfa").value, privilege_level: $("wi-priv").value, inactive_days: +$("wi-inactive").value,
-      n_systems: +$("wi-systems").value, unapproved_changes: +$("wi-unapp").value });
-    out.innerHTML = beforeAfter(r.before, r.after, esc(r.note)) +
-      `<div class="panel-mini-title" style="margin-top:12px"><span>New class probabilities</span></div>${probBars(r.after.probabilities)}`;
-  } catch (e) { fail(out, e); }
-}
-
-async function remediate(action) {
+async function applyOne(action) {
   const out = $("rem-result");
+  const btn = $("remediate-all");
+  if (btn) btn.disabled = true;
   out.innerHTML = spinner("Applying action and re-scoring...");
   try {
-    const r = await post("/api/remediate/" + encodeURIComponent(current.identity_id), action ? { action } : {});
-    out.innerHTML = beforeAfter(r.before, r.after,
-      `Applied <b>${esc(nice(r.action_applied))}</b> (${esc(r.description)}): same transform as the counterfactual engine, re-scored live;
-       blast radius re-computed on the privilege graph where the action changes reach.`);
+    const r = await post("/api/remediate/" + encodeURIComponent(current.identity_id), { action });
+    renderRemResult(out, [r.action_applied], { [r.action_applied]: r.description }, r.before, r.after);
   } catch (e) { fail(out, e); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+async function remediateAll() {
+  const out = $("rem-result");
+  const btn = $("remediate-all");
+  btn.disabled = true;
+  const origLabel = btn.textContent;
+  btn.textContent = "⏳ Applying & re-scoring…";
+  out.innerHTML = spinner("Running best-first greedy remediation...");
+  try {
+    const r = await post("/api/remediate-all/" + encodeURIComponent(current.identity_id), {});
+    renderRemResult(out, r.actions_applied, r.descriptions, r.before, r.after, r);
+    btn.textContent = "✅ Remediation complete";
+    const existingNote = document.getElementById("rem-graph-note");
+    if (existingNote) existingNote.remove();
+    if (r.actions_applied.some((a) => GRAPH_ACTIONS.includes(a))) {
+      btn.insertAdjacentHTML("afterend", `<div class="note" id="rem-graph-note" style="margin-top:8px">Want to watch the privilege graph
+        shrink? <a href="#" id="rem-to-graph">Open the ego-network and remediate there &rarr;</a></div>`);
+      const link = document.getElementById("rem-to-graph");
+      if (link) link.addEventListener("click", (e) => {
+        e.preventDefault(); closeModal(); showPage("graph"); $("graph-id").value = current.identity_id; loadEgo(current.identity_id);
+      });
+    }
+  } catch (e) { fail(out, e); btn.textContent = origLabel; btn.disabled = false; }
+}
+
+function renderRemResult(out, actions, descriptions, before, after, full) {
+  const d = after.risk_index - before.risk_index;
+  out.innerHTML = `<div class="ba">
+    <div class="col"><div class="t">Before</div><div class="big" style="color:${RISK_COLORS[before.predicted_class]}">${fmt(before.risk_index, 0)}</div>${badge(before.predicted_class)}</div>
+    <div class="arrow">&rarr;</div>
+    <div class="col"><div class="t">After</div><div class="big" style="color:${RISK_COLORS[after.predicted_class]}">${fmt(after.risk_index, 0)}</div>${badge(after.predicted_class)}</div>
+    <div class="col"><div class="t">Risk change</div><div class="big" style="color:${d < 0 ? "#6ee7b7" : "#8a93a6"}">${d > 0 ? "+" : ""}${fmt(d, 1)}</div></div>
+    <div class="col"><div class="t">Attack risk</div><div class="big" style="font-size:18px">${fmt(before.attack.expected_attack_risk, 2)} &rarr; ${fmt(after.attack.expected_attack_risk, 2)}</div>
+      <div class="note" style="margin:0">blast ${fmt(before.attack.blast_radius_score, 0)} &rarr; ${fmt(after.attack.blast_radius_score, 0)}</div></div>
+  </div>
+  <div class="note">Applied ${actions.map((a) => `<b>${esc(nice(a))}</b>`).join(", ")} — same transforms as the counterfactual engine,
+    re-scored live; blast radius re-computed on the privilege graph where an action changes reach.
+    ${actions.map((a) => esc(descriptions[a])).join(" · ")}</div>`;
+  out.querySelectorAll(".ba .col .big").forEach((el) => el.classList.add("pop-in"));
+
+  const setTile = (vId, sId, v, s) => { const ve = $(vId); if (!ve) return; ve.textContent = v; if (sId && s !== undefined) $(sId).textContent = s; flashTile(vId); };
+  setTile("tile-risk-v", null, fmt(after.risk_index));
+  if (full) {
+    setTile("tile-compliance-v", "tile-compliance-s", fmt(full.after_compliance_score, 0), `${full.after_gap_count} control gap(s)`);
+  }
+  const blastEl = $("tile-blast-v");
+  if (blastEl && blastEl.textContent !== "—") {
+    setTile("tile-blast-v", "tile-blast-s", fmt(after.attack.blast_radius_score),
+      `${int(after.attack.reachable_critical)} critical reachable (post-remediation)`);
+  }
 }
 
 /* ═════════════ PRIVILEGE GRAPH ═════════════ */
 function forceGraph(el, nodes, edges, { color, radius, width: wfn, label = (d) => d.label, height = 500, dist = 70, charge = -160, ring = null }) {
   el.innerHTML = "";
-  if (!window.d3) { el.innerHTML = `<div class="loading error">D3 missing: src/dashboard/static/js/d3.min.js</div>`; return; }
+  if (!window.d3) { el.innerHTML = `<div class="loading error">D3 missing: src/dashboard/static/js/d3.min.js</div>`; return null; }
   const width = el.clientWidth || 700;
   const svg = d3.select(el).append("svg").attr("width", width).attr("height", height);
   const g = svg.append("g");
@@ -367,45 +398,224 @@ function forceGraph(el, nodes, edges, { color, radius, width: wfn, label = (d) =
     node.attr("cx", (d) => d.x).attr("cy", (d) => d.y);
     text.attr("x", (d) => d.x).attr("y", (d) => d.y);
   });
+  return { svg, g, sim, node, link, text, width, height, nodes, edges };
 }
 
 async function loadGraph() {
   const el = $("graph-overview");
   el.innerHTML = spinner("Building graph...");
   try {
-    const g = await api("/api/graph/overview");
-    const maxW = Math.max(...g.edges.map((e) => e.weight));
+    // Stratified sample across ALL risk levels (see /api/graph/overview): not just
+    // the worst identities, so the graph shows real color/edge-style variety.
+    const g = await api("/api/graph/overview?top_identities=100");
+    const deptEdges = g.edges.filter((e) => !e.kind);
+    const maxW = Math.max(...deptEdges.map((e) => e.weight), 1);
     const risks = g.nodes.filter((n) => n.type === "department").map((n) => n.risk);
     const lo = Math.min(...risks), hi = Math.max(...risks);
-    g.nodes.forEach((n) => { n.title = n.type === "department" ? `${n.label}: avg risk ${n.risk}` : `${n.label} (${n.sensitivity})`; });
+    g.nodes.forEach((n) => {
+      n.title = n.type === "department" ? `${n.label}: avg risk ${n.risk}`
+        : n.type === "identity" ? `${n.label} · ${n.risk_level} (${fmt(n.risk, 1)}) · ${n.department} · ${n.privilege_level}`
+        : `${n.label} (${n.sensitivity})`;
+    });
     forceGraph(el, g.nodes, g.edges, {
-      color: (d) => d.type === "department" ? d3.interpolateRgb("#818cf8", "#f43f5e")((d.risk - lo) / ((hi - lo) || 1)) : SENS_COLORS[d.sensitivity] || "#10d97a",
-      radius: (d) => d.type === "department" ? 13 : 8,
-      width: (e) => 0.5 + 4 * e.weight / maxW, dist: 150, charge: -300,
-      ring: (d) => d.type === "department" ? 0.55 : 1 });
+      color: (d) => d.type === "department" ? d3.interpolateRgb("#818cf8", "#f43f5e")((d.risk - lo) / ((hi - lo) || 1))
+        : d.type === "identity" ? (RISK_COLORS[d.risk_level] || "#f43f5e")
+        : SENS_COLORS[d.sensitivity] || "#10d97a",
+      radius: (d) => d.type === "department" ? 13 : d.type === "identity" ? 5 : 8,
+      label: (d) => d.type === "identity" ? "" : d.label,
+      width: (e) => e.kind ? 0.6 : 0.5 + 4 * e.weight / maxW,
+      dist: 150, charge: -300,
+      ring: (d) => d.type === "department" ? 0.45 : d.type === "identity" ? 1.25 : 0.85 });
+    const mixStr = Object.entries(g.level_mix || {}).map(([k, v]) => `${v} ${k}`).join(", ");
+    $("graph-id-count").textContent = `${g.identity_count} identities shown (${mixStr}) of 10,000 total — `
+      + `a stratified sample across all risk levels, ranked by attack rank within each level.`;
   } catch (e) { fail(el, e); }
 }
 
+let egoHandle = null, egoId = null;
 async function loadEgo(id) {
   const el = $("graph-identity");
   el.innerHTML = spinner();
   $("graph-chips").innerHTML = "";
+  $("graph-remediate-result").innerHTML = "";
+  const btn0 = $("graph-remediate");
+  btn0.disabled = true;
+  btn0.classList.remove("complete");
+  btn0.innerHTML = "&#9889; Remediate &amp; shrink blast radius";
+  egoHandle = null; egoId = null;
   try {
     const g = await api("/api/graph/identity/" + encodeURIComponent(id.trim()));
     g.nodes.forEach((n) => { n.title = n.type === "resource" ? `${n.label} (${n.sensitivity})` : n.label; });
-    forceGraph(el, g.nodes, g.edges, {
+    egoHandle = forceGraph(el, g.nodes, g.edges, {
       color: (d) => d.type === "identity" ? "#f43f5e" : d.type === "system" ? (d.admin ? "#a855f7" : "#10d97a") : SENS_COLORS[d.sensitivity],
       radius: (d) => d.type === "identity" ? 14 : d.type === "system" ? 10 : 5,
       label: (d) => d.type === "resource" ? "" : d.label, dist: 55 });
+    egoId = id.trim().toUpperCase();
     const s = g.summary;
     $("graph-chips").innerHTML = [["Reachable resources", s.reachable_resources], ["Critical", s.reachable_critical],
       ["High", s.reachable_high], ["Systems", s.reachable_systems], ["Admin systems", s.admin_systems],
       ["Direct accesses", g.direct_resources], ["Shown", g.shown_resources]]
       .map(([k, v]) => `<span class="chip">${k}: <b>${int(v)}</b></span>`).join("") +
       `<span class="chip">Attack path: <b>${esc(s.attack_path || "n/a")}</b></span>`;
+    $("graph-remediate").disabled = false;
   } catch (e) { fail(el, e); }
 }
 $("graph-form").addEventListener("submit", (e) => { e.preventDefault(); if ($("graph-id").value.trim()) loadEgo($("graph-id").value); });
+
+/* Animate a number from -> to inside an element (used by remediation panels). */
+function animateNumber(el, from, to, { dur = 900, decimals = 0, suffix = "" } = {}) {
+  if (!el) return;
+  const t0 = performance.now();
+  const step = (t) => {
+    const p = Math.min(1, (t - t0) / dur);
+    const e = 1 - Math.pow(1 - p, 3);
+    el.textContent = (from + (to - from) * e).toFixed(decimals) + suffix;
+    if (p < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function remStep(out, text, state = "run") {
+  const row = document.createElement("div");
+  row.className = "rem-step " + state;
+  row.innerHTML = `<span class="rem-ic"></span><span>${text}</span>`;
+  out.appendChild(row);
+  return row;
+}
+
+$("graph-remediate").addEventListener("click", async () => {
+  if (!egoId || !egoHandle) return;
+  const btn = $("graph-remediate"), out = $("graph-remediate-result");
+  const reset = () => { btn.disabled = false; btn.classList.remove("complete"); btn.innerHTML = "&#9889; Remediate &amp; shrink blast radius"; };
+  btn.disabled = true;
+  btn.textContent = "\u23F3 Applying remediation\u2026";
+  out.innerHTML = `<div class="rem-log" id="rem-log"></div>`;
+  const log = $("rem-log");
+
+  try {
+    const s1 = remStep(log, "Running best-first greedy remediation on the live model\u2026");
+    const r = await post("/api/remediate-all/" + encodeURIComponent(egoId), {});
+    s1.className = "rem-step ok";
+    s1.lastChild.textContent = `Actions applied: ${r.actions_applied.map(nice).join(", ")}`;
+
+    const graphActions = r.actions_applied.filter((a) => GRAPH_ACTIONS.includes(a));
+    if (!graphActions.length) {
+      remStep(log, `Changes the risk score `
+        + `(${fmt(r.before.risk_index, 0)} \u2192 ${fmt(r.after.risk_index, 0)}) but not graph reach, `
+        + `so the network above is unchanged.`, "info");
+      btn.classList.add("complete");
+      btn.textContent = "\u2705 Remediated (score only)";
+      return;
+    }
+
+    const s2 = remStep(log, "Recomputing attacker reach on the privilege graph\u2026");
+    const g2 = await api(`/api/graph/identity/${encodeURIComponent(egoId)}?after=${encodeURIComponent(graphActions.join(","))}`);
+    const after = g2.after;
+    s2.className = "rem-step ok";
+    s2.lastChild.textContent = "Reach recomputed on the privilege graph";
+
+    const keptRes = new Set(after.kept_resource_ids.map((x) => "R:" + x));
+    const keptSys = new Set(after.kept_systems);
+    const keptAdmin = new Set(after.kept_admin_systems);
+    const { svg, g, sim, node, link, text, nodes, edges, width, height } = egoHandle;
+
+    const removedNode = (d) =>
+      (d.type === "resource" && !keptRes.has(d.id)) ||
+      (d.type === "system" && !keptSys.has(d.id));
+    const removedLink = (d) => removedNode(d.source) || removedNode(d.target);
+    const me = nodes.find((n) => n.type === "identity") || { x: width / 2, y: height / 2 };
+
+    /* 1 \u2014 pulse the identity, then fire a shockwave ring outward */
+    node.filter((d) => d.type === "identity").transition().duration(220).attr("r", 22)
+      .transition().duration(320).attr("r", 14);
+    const wave = g.append("circle").attr("cx", me.x).attr("cy", me.y).attr("r", 8)
+      .attr("fill", "none").attr("stroke", "#10d97a").attr("stroke-width", 3).attr("opacity", 0.9);
+    wave.transition().duration(850).ease(d3.easeCubicOut)
+      .attr("r", Math.max(width, height) * 0.6).attr("stroke-width", 0.5).attr("opacity", 0).remove();
+    await sleep(180);
+
+    /* 2 \u2014 revoked edges snap first, staggered by distance from the identity */
+    const dist = (d) => Math.hypot((d.x ?? me.x) - me.x, (d.y ?? me.y) - me.y);
+    const maxD = Math.max(1, d3.max(nodes, dist) || 1);
+    const delayOf = (d) => 260 * (dist(d) / maxD);
+
+    link.filter(removedLink).transition().delay((d) => delayOf(d.target)).duration(340)
+      .ease(d3.easeCubicIn).attr("stroke", "#f43f5e").attr("stroke-opacity", 0).attr("stroke-width", 0.3);
+
+    /* 3 \u2014 revoked nodes flash red, then collapse into nothing */
+    node.filter(removedNode).transition().delay(delayOf).duration(200).attr("fill", "#f43f5e")
+      .transition().duration(420).ease(d3.easeBackIn.overshoot(1.4))
+      .attr("r", 0).attr("opacity", 0);
+    text.filter(removedNode).transition().delay(delayOf).duration(380).attr("opacity", 0);
+
+    /* 4 \u2014 systems that keep access but lose admin go purple -> green, dashed -> solid */
+    const demoted = (d) => d.type === "system" && d.admin && keptSys.has(d.id) && !keptAdmin.has(d.id);
+    node.filter(demoted).transition().delay(420).duration(650).attr("fill", "#10d97a");
+    link.filter((d) => d.kind === "admin" && keptSys.has(d.target.id) && !keptAdmin.has(d.target.id))
+      .transition().delay(420).duration(650).attr("stroke", "#10d97a").attr("stroke-dasharray", null);
+
+    await sleep(780);
+
+    /* 5 \u2014 drop the revoked nodes out of the simulation and re-heat it, so the
+           surviving graph physically contracts toward the identity            */
+    node.filter(removedNode).style("display", "none");
+    link.filter(removedLink).style("display", "none");
+    text.filter(removedNode).style("display", "none");
+
+    const survivors = nodes.filter((d) => !removedNode(d));
+    const alive = new Set(survivors.map((n) => n.id));
+    const survivingEdges = edges.filter((e) => alive.has(e.source.id) && alive.has(e.target.id));
+    sim.nodes(survivors);
+    sim.force("link").links(survivingEdges);
+    sim.force("charge").strength(-120);
+    sim.alpha(0.9).alphaDecay(0.035).restart();
+
+    remStep(log, `${survivors.length - 1} of ${nodes.length - 1} access paths retained \u2014 `
+      + `the rest were revoked`, "ok");
+
+    /* 6 \u2014 chips and the before/after strip, with the numbers counting down */
+    $("graph-chips").innerHTML = `
+      <span class="chip">Reachable resources: <b id="ch-res">0</b></span>
+      <span class="chip">Critical: <b id="ch-crit">0</b></span>
+      <span class="chip">High: <b id="ch-high">0</b></span>
+      <span class="chip" style="color:#6ee7b7">Blast radius: <b id="ch-blast">0</b>/100</span>`;
+    animateNumber($("ch-res"), g2.summary.reachable_resources, after.reachable_resources);
+    animateNumber($("ch-crit"), g2.summary.reachable_critical, after.reachable_critical);
+    animateNumber($("ch-high"), g2.summary.reachable_high, after.reachable_high);
+    animateNumber($("ch-blast"), g2.summary.blast_radius_score, after.blast_radius_score, { decimals: 1 });
+
+    const blastBefore = g2.summary.blast_radius_score;
+    out.insertAdjacentHTML("beforeend", `
+      <div class="ba rem-reveal" style="margin-top:12px">
+        <div class="col"><div class="t">Actions applied</div>
+          <div class="big" style="font-size:13px;color:#d8b4fe">${esc(r.actions_applied.map(nice).join(", "))}</div></div>
+        <div class="col"><div class="t">Risk before</div>
+          <div class="big" style="color:${RISK_COLORS[r.before.predicted_class]}">${fmt(r.before.risk_index, 0)}</div>
+          ${badge(r.before.predicted_class)}</div>
+        <div class="arrow">&rarr;</div>
+        <div class="col"><div class="t">Risk after</div>
+          <div class="big" id="rem-after-score" style="color:${RISK_COLORS[r.after.predicted_class]}">\u2014</div>
+          ${badge(r.after.predicted_class)}</div>
+        <div class="col"><div class="t">Blast radius</div>
+          <div class="big" id="rem-after-blast" style="color:#6ee7b7">\u2014</div>
+          <div class="t" style="color:#6ee7b7">of 100</div></div>
+      </div>
+      <div class="note">${esc(Object.values(r.descriptions).join(" \u00b7 "))} \u2014 attacker reach fell from
+        <b>${int(g2.summary.reachable_resources)}</b> to <b>${int(after.reachable_resources)}</b> resources
+        (<b>${int(g2.summary.reachable_critical)}</b> \u2192 <b>${int(after.reachable_critical)}</b> critical),
+        recomputed on the live privilege graph.</div>`);
+    animateNumber($("rem-after-score"), r.before.risk_index, r.after.risk_index, { dur: 1100 });
+    animateNumber($("rem-after-blast"), blastBefore, after.blast_radius_score, { dur: 1100, decimals: 1 });
+
+    btn.classList.add("complete");
+    btn.textContent = "\u2705 Remediation complete";
+  } catch (e) {
+    remStep(log || out, esc(e.message || e), "err");
+    reset();
+  }
+});
 
 /* ═════════════ MODEL PERFORMANCE ═════════════ */
 async function loadPerformance() {
@@ -496,98 +706,13 @@ async function loadOrg() {
   } catch (e) { fail($("chi2-note"), e); }
 }
 
-/* ═════════════ QUIET RISK ═════════════ */
-async function loadQuietRisk() {
-  try {
-    const d = await api("/api/quiet-risk");
-    const m = d.metrics, byQ = Object.fromEntries(m.quadrants.map((q) => [q.quadrant, q]));
-    const meta = { QUIET_RISK: ["purple", "behaviour low · structure high"], CONSENSUS_RISK: ["red", "both layers high"],
-      NOISY_BENIGN: ["orange", "behaviour high · structure low"], CONSENSUS_BENIGN: ["green", "both layers low"] };
-    renderKpis($("quadrant-kpis"), Object.keys(meta).map((q) => kpi(meta[q][0], nice(q), m.quadrant_counts[q] || 0,
-      `${meta[q][1]}<br>true anomalies ${pct(byQ[q]?.true_anomaly_rate)} · blast ${fmt(byQ[q]?.mean_blast_radius)} · compliance ${fmt(byQ[q]?.mean_compliance)}`)));
-    const groups = Object.keys(QUAD_COLORS);
-    chart("chart-quadrants", { type: "scatter", data: { datasets: groups.map((q) => ({ label: nice(q),
-      data: d.scatter.filter((p) => p.quadrant === q).map((p) => ({ x: p.behavioural_pct, y: p.structural_pct, id: p.identity_id })),
-      backgroundColor: QUAD_COLORS[q] + "b0", pointRadius: q === "QUIET_RISK" ? 3.5 : 2.2 })) },
-      options: { scales: axes({ x: { min: 0, max: 100, title: { display: true, text: "Behavioural percentile (model risk)" } },
-        y: { min: 0, max: 100, title: { display: true, text: "Structural percentile (blast + SoD + compliance)" } } }),
-        plugins: { tooltip: { callbacks: { label: (c) => `${c.raw.id}: behaviour ${fmt(c.raw.x, 0)}, structure ${fmt(c.raw.y, 0)}` } } },
-        onClick: (_, els) => { if (els.length) { const ds = charts["chart-quadrants"].data.datasets[els[0].datasetIndex]; openIdentity(ds.data[els[0].index].id); } } } });
-    $("quiet-rules").innerHTML = barRows(Object.entries(m.quiet_top_sod_rules), { color: "linear-gradient(90deg,#a855f7,#c084fc)" });
-    $("quiet-note").innerHTML = `<b>${int(m.quiet_risk_count)}</b> identities (${fmt(m.quiet_risk_pct)}%) are rated LOW/MEDIUM by the behavioural model while
-      being structurally in the top 20%. ${pct(m.quiet_reach_critical_rate, 0)} of them can reach a CRITICAL resource. Their ground-truth anomaly
-      rate is ${pct(m.quiet_true_anomaly_rate)} vs ${pct(m.consensus_benign_true_anomaly_rate)} for consensus-benign identities: the risk is latent
-      (what they <i>could</i> do), which is exactly why a structural layer is needed.`;
-    $("quiet-table").innerHTML = d.top.map((r) => `<tr class="click" data-id="${esc(r.identity_id)}"><td class="mono">${esc(r.identity_id)}</td>
-      <td>${esc(r.department)}</td><td>${esc(r.privilege_level)}</td><td>${r.mfa_enabled ? "yes" : "<b style='color:#fda4af'>NO</b>"}</td>
-      <td>${badge(r.xgb_risk_level_pred)}</td><td class="n">${fmt(r.blast_radius_score)}</td><td class="n">${r.sod_severity_score}</td>
-      <td style="font-size:11.5px">${esc(nice(r.sod_rules))}</td><td class="n">${fmt(r.compliance_score, 0)}</td><td class="n">${fmt(r.disagreement_score)}</td></tr>`).join("");
-  } catch (e) { fail($("quadrant-kpis"), e); }
-}
-
-/* ═════════════ REMEDIATION ═════════════ */
-async function loadRemediation() {
-  try {
-    const d = await api("/api/remediation");
-    const m = d.metrics, S = m.strategies;
-    const best = (k) => Math.max(...S.map((s) => s[k]));
-    $("strategy-cards").innerHTML = S.map((s, i) => `<div class="card" style="border-color:${STRAT_COLORS[i]}55">
-      <div class="card-title"><span style="color:${STRAT_COLORS[i] === "#5b6478" ? "#c7cede" : STRAT_COLORS[i]}">${esc(s.strategy)}</span><small>${s.identities_fixed} fixes</small></div>
-      <div class="grid grid-3" style="gap:10px">
-        ${[["Risk reduction", s.total_risk_reduction, "total_risk_reduction"], ["Attack risk removed", s.total_ear_removed, "total_ear_removed"],
-          ["Critical paths", s.critical_paths_removed, "critical_paths_removed"]].map(([t, v, k]) =>
-          `<div><div class="note" style="margin:0">${t}</div><div style="font-size:20px;font-weight:800;font-family:var(--mono);color:${v === best(k) ? "#6ee7b7" : "#f4f6fa"}">${int(v)}</div></div>`).join("")}
-      </div>
-      <div class="note">${fmt(s.pct_org_ear_removed)}% of the organisation's expected attack risk · ${s.quiet_risk_identities_fixed} quiet-risk identities fixed</div>
-      <div class="chips">${Object.entries(s.action_mix).map(([a, n]) => `<span class="chip">${esc(nice(a))}: <b>${n}</b></span>`).join("")}</div></div>`).join("");
-    const labels = S.map((s) => s.strategy.split(" (")[0]);
-    [["chart-rem-risk", "total_risk_reduction"], ["chart-rem-ear", "total_ear_removed"], ["chart-rem-crit", "critical_paths_removed"]].forEach(([id, k]) =>
-      chart(id, { type: "bar", data: { labels, datasets: [{ data: S.map((s) => s[k]), backgroundColor: STRAT_COLORS, borderRadius: 7 }] },
-        options: { plugins: { legend: { display: false } }, scales: axes({ x: { grid: { display: false } } }) } }));
-    $("strategy-tables").innerHTML = d.top_by_strategy.map(({ strategy: s, rows }, i) => `<div class="card">
-      <div class="card-title" style="color:${STRAT_COLORS[i] === "#5b6478" ? "#c7cede" : STRAT_COLORS[i]}">${esc(s)} <small>first 10 of ${m.budget}</small></div>
-      <div class="table-wrap"><table><thead><tr><th>Identity</th><th>Action</th><th class="n">&Delta; risk</th><th class="n">&Delta; attack</th></tr></thead><tbody>
-      ${rows.map((r) => `<tr class="click" data-id="${esc(r.identity_id)}"><td class="mono">${esc(r.identity_id)}</td><td style="font-size:11.5px">${esc(nice(r.action))}</td>
-        <td class="n">${fmt(r.risk_reduction)}</td><td class="n">${fmt(r.ear_reduction, 2)}</td></tr>`).join("")}</tbody></table></div></div>`).join("");
-    $("rem-summary").textContent = d.summary_text;
-  } catch (e) { fail($("strategy-cards"), e); }
-}
-
-/* ═════════════ RESEARCH ═════════════ */
-async function loadResearch() {
-  try {
-    const d = await api("/api/research");
-    const f = d.fusion, fi = d.fidelity, g = d.graph, ag = fi.explanation_action_agreement;
-    const gain = f.f1_gain_vs_best_single, ci = f.f1_gain_ci95;
-    renderKpis($("research-hero"), [
-      kpi(f.gain_significant ? "green" : "orange", "Gap 1 · fusion F1 gain", gain * 100,
-        `points vs ${esc(f.best_single_signal)} · 95% CI [${fmt(ci[0] * 100, 2)}, ${fmt(ci[1] * 100, 2)}] · ${f.gain_significant ? "significant" : "not significant"}`, 2, " pts"),
-      kpi("green", "Gap 2 · SHAP fidelity", fi.global_drop_ratio,
-        `x the drop of random features · ${fmt(fi.pct_high_fidelity)}% high-fidelity (${pct(fi.pct_high_fidelity_by_predicted_class["1"], 0)} of predicted anomalies)`, 1, "x"),
-      kpi("blue", "Explanation-action agreement", ag ? ag.agreement_rate * 100 : 0,
-        ag ? `of ${int(ag.identities)} recommended actions touch the identity's own top SHAP factors` : "not computed", 1, "%"),
-      kpi("purple", "Gap 3 · novel graph outliers", g.novel_outliers,
-        `${int(g.structural_outliers)} structural outliers · neighbour signal ${g.neighbour_signal_adds_value ? "adds" : "adds no"} AUC (${g.test_auc_own_risk} &rarr; ${g.test_auc_own_plus_neighbour})`),
-    ]);
-    $("fusion-table").innerHTML = f.results.map((r) => `<tr style="${r.signal.startsWith("FUSION") ? "font-weight:700" : ""}">
-      <td>${esc(r.signal)}</td><td class="n">${fmt(r.precision, 3)}</td><td class="n">${fmt(r.recall, 3)}</td>
-      <td class="n">${fmt(r.f1, 3)}</td><td class="n">${fmt(r.roc_auc, 3)}</td></tr>`).join("");
-    $("fusion-note").innerHTML = `Meta-model weights: ${Object.entries(f.meta_coefficients).map(([k, v]) => `${esc(k)} <b>${fmt(v, 2)}</b>`).join(" · ")}.
-      The temporal signal carries no information on this synthetic data (events are spread uniformly over the year), so fusion cannot beat XGBoost here.`;
-    chart("chart-fidelity", { type: "line", data: { labels: fi.curve.map((c) => "k=" + c.k), datasets: [
-      { label: "Top-k SHAP features removed", data: fi.curve.map((c) => c.mean_drop_shap_topk), borderColor: "#818cf8", backgroundColor: "rgba(99,102,241,.15)", fill: true, tension: .3 },
-      { label: "k random features removed", data: fi.curve.map((c) => c.mean_drop_random_k), borderColor: "#f59e0b", backgroundColor: "rgba(245,158,11,.1)", fill: true, tension: .3 }] },
-      options: { scales: axes({ y: { title: { display: true, text: "Mean probability drop" } } }) } });
-    $("research-texts").innerHTML = Object.entries(d.texts).filter(([, t]) => t).map(([k, t]) =>
-      `<div class="card"><div class="card-title">${esc(k)} <small>full report file</small></div><pre class="summary-text">${esc(t)}</pre></div>`).join("");
-  } catch (e) { fail($("research-hero"), e); }
-}
-
 const LOADERS = { overview: loadOverview, explorer: () => loadIdentities(1), graph: loadGraph, performance: loadPerformance,
-  compliance: loadCompliance, org: loadOrg, quietrisk: loadQuietRisk, remediation: loadRemediation, research: loadResearch };
+  compliance: loadCompliance, org: loadOrg };
+
 
 /* ── init ── */
 loadDepartments().catch(() => {});
+loadTicker().catch(() => {});
 const pageFromHash = () => { const h = (location.hash || "#overview").slice(1); return LOADERS[h] ? h : "overview"; };
 showPage(pageFromHash());
 window.addEventListener("hashchange", () => showPage(pageFromHash()));
