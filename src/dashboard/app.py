@@ -464,8 +464,17 @@ def api_graph_overview():
              for d in sorted(e["department"].unique())]
     nodes += [{"id": f"S:{s}", "label": s, "type": "system", "sensitivity": sens.get(s, "")}
               for s in sorted(e["system_name"].unique())]
+    # Every department has at least some access to almost every system at org scale
+    # (10,000 identities), so the full department<->system matrix is a complete
+    # bipartite graph: all 10 x 15 = 150 edges exist, with weights in a narrow band
+    # (~950-1300), which renders as a dense, undifferentiated mesh with no visible
+    # structure. Keep only each department's top-4 systems by access volume so the
+    # graph actually shows each department's real system footprint instead of
+    # "everyone touches everything."
+    e_top = e.sort_values(["department", "weight"], ascending=[True, False]) \
+        .groupby("department", group_keys=False).head(4)
     edges = [{"source": f"D:{d}", "target": f"S:{s}", "weight": int(w)}
-             for d, s, w in e.itertuples(index=False)]
+             for d, s, w in e_top.itertuples(index=False)]
 
     top_n = int(request.args.get("top_identities", 100))
     top_n = max(0, min(top_n, 500))

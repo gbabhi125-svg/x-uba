@@ -445,11 +445,14 @@ async function loadGraph() {
         : SENS_COLORS[d.sensitivity] || "#10d97a",
       radius: (d) => d.type === "department" ? 13 : d.type === "identity" ? 5 : 8,
       label: (d) => d.type === "identity" ? "" : d.label,
-      width: (e) => e.kind ? 0.6 : 0.5 + 4 * e.weight / maxW,
-      // department<->system edges (the real org backbone) stay clearly visible;
-      // identity<->system edges start faint so the graph reads as structure, not
-      // noise, until you hover a node to pull its own links out of the crowd.
-      opacity: (e) => e.kind ? 0.22 : 0.65,
+      width: (e) => e.kind ? 0.5 : 0.5 + 4 * e.weight / maxW,
+      // department<->system edges (the real org backbone: each department's
+      // top systems by access volume, not the full dept x system matrix which
+      // is a near-complete graph at this scale and shows no real structure)
+      // stay clearly visible; identity<->system edges start near-invisible so
+      // the graph reads as structure, not noise, until you hover a node to
+      // pull its own links out of the crowd.
+      opacity: (e) => e.kind ? 0.1 : 0.65,
       dist: 150, charge: -300,
       ring: (d) => d.type === "department" ? 0.45 : d.type === "identity" ? 1.25 : 0.85 });
     const mixStr = Object.entries(g.level_mix || {}).map(([k, v]) => `${v} ${k}`).join(", ");
