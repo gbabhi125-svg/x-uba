@@ -425,11 +425,13 @@ async function loadGraph() {
   const el = $("graph-overview");
   el.innerHTML = spinner("Building graph...");
   try {
-    // Stratified sample across ALL risk levels (see /api/graph/overview): not just
-    // the worst identities, so the graph shows real color/edge-style variety. Kept
-    // smaller than the max (60, not 100+) so the default view is still legible --
-    // hover isolates one node's connections regardless of count.
-    const g = await api("/api/graph/overview?top_identities=60");
+    // Department -> system only. Overlaying a sample of individual identities on
+    // top of this (top_identities>0) draws one more edge set per identity around
+    // the whole ring, which at any sample size reads as a dense starburst/hairball
+    // rather than legible structure -- the org graph's job is to show each
+    // department's real system footprint, not individual identities (those are
+    // explored per-identity in the Privilege Graph Explorer's ego-network view).
+    const g = await api("/api/graph/overview?top_identities=0");
     const deptEdges = g.edges.filter((e) => !e.kind);
     const maxW = Math.max(...deptEdges.map((e) => e.weight), 1);
     const risks = g.nodes.filter((n) => n.type === "department").map((n) => n.risk);
@@ -455,10 +457,8 @@ async function loadGraph() {
       opacity: (e) => e.kind ? 0.1 : 0.65,
       dist: 150, charge: -300,
       ring: (d) => d.type === "department" ? 0.45 : d.type === "identity" ? 1.25 : 0.85 });
-    const mixStr = Object.entries(g.level_mix || {}).map(([k, v]) => `${v} ${k}`).join(", ");
-    $("graph-id-count").textContent = `${g.identity_count} identities shown (${mixStr}) of 10,000 total — `
-      + `a stratified sample across all risk levels, ranked by attack rank within each level. `
-      + `Hover any node to isolate its connections.`;
+    $("graph-id-count").textContent = `Each department's top systems by access volume. `
+      + `Hover any node to isolate its connections. Load an identity below to see its own blast radius.`;
   } catch (e) { fail(el, e); }
 }
 
@@ -736,7 +736,225 @@ async function loadOrg() {
   } catch (e) { fail($("chi2-note"), e); }
 }
 
-const LOADERS = { overview: loadOverview, explorer: () => loadIdentities(1), graph: loadGraph, performance: loadPerformance,
+
+/* ═════════════ LIVE MONITOR ═════════════
+   Events are applied to the server's running feature aggregates one at a time; after each one the
+   trained models re-predict (POST /api/live/event/<id>). Nothing here is computed in the browser. */
+const LV = { id: null, mode: null, pending: [], timer: null, paused: false, busy: false, hist: [], stored: null,
+             prev: null, graphSig: "", graph: null, total: 0, played: 0 };
+
+const CUSTOM_LABELS = { privilege_level: "Privilege", login_count: "Logins", failed_login_rate: "Failed-login rate",
+  night_login_rate: "Night-login rate", unique_countries: "Countries", unique_devices: "Devices",
+  mfa_usage_rate: "MFA usage rate", mfa_enabled: "MFA enabled", access_count: "Resource accesses",
+  resource_count: "Resources touched", system_count: "Systems touched", sensitive_resource_access: "Sensitive accesses",
+  data_download_volume: "Download volume (MB)", admin_actions: "Admin-style actions",
+  privilege_changes_count: "Privilege changes", privilege_escalations: "Privilege escalations",
+  unapproved_changes: "Unapproved changes", inactive_days: "Inactive days" };
+
+async function loadLiveFields() {
+  if (LV.fields) return LV.fields;
+  const spec = await api("/api/live/fields");
+  const form = $("live-custom-form");
+  form.innerHTML = Object.entries(spec).map(([k, s]) => {
+    const label = CUSTOM_LABELS[k] || nice(k);
+    const field = s.type === "choice"
+      ? `<select data-k="${k}"><option value="">(keep current)</option>${s.choices.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}</select>`
+      : `<input data-k="${k}" type="number" step="any" min="${s.min}" max="${s.max}" placeholder="${s.min}-${s.max}">`;
+    return `<div class="custom-field" id="cf-${k}"><label title="${esc(label)}">${esc(label)}</label>${field}</div>`;
+  }).join("");
+  form.querySelectorAll("[data-k]").forEach((el) => el.addEventListener("input", () =>
+    $(`cf-${el.dataset.k}`).classList.toggle("changed", el.value !== "")));
+  LV.fields = spec;
+  return spec;
+}
+
+async function liveCustomSubmit(e) {
+  e.preventDefault();
+  if (!LV.id) return;
+  const overrides = {};
+  $("live-custom-form").querySelectorAll("[data-k]").forEach((el) => {
+    if (el.value !== "") overrides[el.dataset.k] = el.tagName === "SELECT" ? (isNaN(+el.value) ? el.value : +el.value) : +el.value;
+  });
+  if (!Object.keys(overrides).length) { $("live-custom-status").textContent = "Set at least one field first."; return; }
+  $("live-custom-status").textContent = "Predicting...";
+  try {
+    const out = await post(`/api/live/custom/${encodeURIComponent(LV.id)}`, { overrides });
+    LV.hist.push({ n: out.snapshot.events_seen + 0.5, risk: out.snapshot.risk_index, level: out.snapshot.risk_level, injected: true });
+    liveRender(out.snapshot, { text: out.text, kind: "custom", injected: true }, out.snapshot.risk_index - (LV.prev ? LV.prev.risk_index : 0), false);
+    $("live-custom-status").textContent = "Predicted live on your scenario (not from the dataset).";
+  } catch (e2) { $("live-custom-status").textContent = e2.message; }
+}
+async function liveCustomClear() {
+  if (!LV.id) return;
+  $("live-custom-form").querySelectorAll("[data-k]").forEach((el) => { el.value = ""; $(`cf-${el.dataset.k}`).classList.remove("changed"); });
+  try {
+    const out = await post(`/api/live/custom/${encodeURIComponent(LV.id)}`, { clear: true });
+    liveRender(out.snapshot, { text: out.text, kind: "custom", injected: false }, 0, false);
+    $("live-custom-status").textContent = "Overrides cleared; session resumed from its real values.";
+  } catch (e2) { $("live-custom-status").textContent = e2.message; }
+}
+$("live-custom-form").addEventListener("submit", liveCustomSubmit);
+$("live-custom-clear").addEventListener("click", liveCustomClear);
+
+async function loadLive() {
+  try {
+    await loadLiveFields();
+    const sug = await api("/api/live/suggest");
+    $("live-suggest").innerHTML = sug.map((s) => `<option value="${esc(s.identity_id)}">${esc(s.level)} · ${esc(s.department)} · ${esc(s.privilege_level)}</option>`).join("");
+    $("live-quick").innerHTML = `<span class="note" style="margin:0 4px 0 0">Quick examples:</span>` + sug.map((s) =>
+      `<button type="button" class="live-chip" data-id="${esc(s.identity_id)}">${esc(s.identity_id)} · ${badge(s.level)} · ${esc(s.privilege_level)}</button>`).join("");
+    $("live-quick").querySelectorAll(".live-chip").forEach((b) => b.addEventListener("click", () => { $("live-id").value = b.dataset.id; liveStart(); }));
+    if (!$("live-id").value && sug.length) $("live-id").value = (sug.find((s) => s.level === "LOW") || sug[0]).identity_id;
+  } catch (e) { fail($("live-status"), e); }
+}
+const liveTick = () => $("page-live").classList.contains("active");
+
+async function liveStart() {
+  const id = $("live-id").value.trim().toUpperCase();
+  if (!id) return;
+  clearInterval(LV.timer); LV.timer = null; LV.pending = []; LV.hist = []; LV.prev = null; LV.graphSig = ""; LV.played = 0;
+  $("live-status").innerHTML = spinner("Starting session, loading models and event history...");
+  $("live-feed").innerHTML = `<div class="empty">No events yet</div>`;
+  $("live-custom-form").querySelectorAll("[data-k]").forEach((el) => { el.value = ""; $(`cf-${el.dataset.k}`).classList.remove("changed"); });
+  $("live-custom-status").textContent = "";
+  try {
+    const d = await api(`/api/live/start/${encodeURIComponent(id)}?mode=${$("live-mode").value}`);
+    LV.id = d.identity.identity_id; LV.mode = d.mode; LV.stored = d.stored; LV.total = d.total_events;
+    LV.pending = d.queue.slice();
+    LV.hist = [{ n: d.snapshot.events_seen, risk: d.snapshot.risk_index, level: d.snapshot.risk_level }];
+    const i = d.identity;
+    $("live-status").innerHTML = `<b>${esc(i.name)}</b> <span class="mono">${esc(i.identity_id)}</span> · ${esc(i.department)} · ${esc(i.job_title)} · ${esc(i.privilege_level)} · MFA ${i.mfa_enabled ? "on" : "OFF"} — ` +
+      (LV.mode === "replay"
+        ? `replaying <b>${d.total_events}</b> real events from an empty state; the final score equals the batch prediction (stored risk ${fmt(d.stored.risk_index)}, ${esc(d.stored.risk_level)}).`
+        : `full history of ${d.total_events} real events loaded (risk ${fmt(d.snapshot.risk_index)}). Inject an attack below and watch it react.`);
+    $("live-scen").innerHTML = Object.entries(d.scenarios).map(([k, desc]) =>
+      `<button type="button" class="live-chip ${k === "normal" ? "" : "attack"}" data-s="${k}" title="${esc(desc)}">${k === "normal" ? "&#9654;" : "&#9889;"} ${esc(nice(k))}</button>`).join("");
+    $("live-scen").querySelectorAll(".live-chip").forEach((b) => b.addEventListener("click", () => liveInject(b.dataset.s)));
+    LV.paused = false; $("live-play").disabled = false; $("live-play").innerHTML = "&#9208; Pause";
+    liveRender(d.snapshot, null, 0, true);
+    liveStartTimer();
+  } catch (e) { fail($("live-status"), e); }
+}
+
+function liveStartTimer() {
+  clearInterval(LV.timer);
+  LV.timer = setInterval(liveStep, +$("live-speed").value);
+}
+
+async function liveStep() {
+  if (LV.busy || LV.paused || !LV.pending.length || !liveTick()) return;
+  LV.busy = true;
+  const ev = LV.pending.shift();
+  try {
+    const out = await post("/api/live/event/" + encodeURIComponent(LV.id), { event: ev });
+    LV.played++;
+    const before = LV.prev ? LV.prev.risk_index : out.snapshot.risk_index;
+    LV.hist.push({ n: out.snapshot.events_seen, risk: out.snapshot.risk_index, level: out.snapshot.risk_level, injected: !!ev.injected });
+    liveRender(out.snapshot, { text: ev.text || out.text, kind: ev.kind, injected: !!ev.injected }, out.snapshot.risk_index - before, false);
+  } catch (e) { LV.pending = []; fail($("live-status"), e); }
+  LV.busy = false;
+}
+
+async function liveInject(name) {
+  if (!LV.id) return;
+  try {
+    const d = await api(`/api/live/scenario/${encodeURIComponent(LV.id)}/${name}`);
+    LV.pending.push(...d.events);
+    LV.paused = false; $("live-play").innerHTML = "&#9208; Pause";
+  } catch (e) { fail($("live-status"), e); }
+}
+
+function liveRender(s, ev, delta, first) {
+  LV.prev = s;
+  const lvlColor = RISK_COLORS[s.risk_level];
+  const remain = LV.pending.length;
+  const tiles = [
+    ["Risk index (live)", fmt(s.risk_index), `<span class="badge ${esc(s.risk_level)}">${esc(s.risk_level)}</span> ${LV.stored ? `batch: ${fmt(LV.stored.risk_index)}` : ""}`],
+    ["Predicted threat", esc(nice(s.threat.predicted)), s.threat.top.slice(0, 2).map((t) => `${esc(nice(t.class))} ${pct(t.p, 0)}`).join(" · ")],
+    ["Anomaly probability", pct(s.anomaly_probability, 1), "XGBoost is_anomaly model"],
+    ["Blast radius", fmt(s.blast.blast_radius_score), `${int(s.blast.reachable_resources)} resources · ${int(s.blast.reachable_critical)} critical`],
+    ["Riskier than", fmt(s.percentile, 0) + "%", "of all 10,000 identities"],
+    ["Events processed", int(s.events_seen), remain ? `${remain} queued` : "stream idle"],
+  ];
+  $("live-kpis").innerHTML = tiles.map(([l, v, sub], i) => `<div class="card kpi ${i === 0 ? ({ CRITICAL: "red", HIGH: "orange", MEDIUM: "blue", LOW: "green" }[s.risk_level]) : "purple"}">
+    <div class="label">${l}</div><div class="value" style="font-size:${i === 1 ? 17 : 26}px">${v}</div><div class="delta">${sub}</div></div>`).join("");
+
+  if (ev) {
+    const feed = $("live-feed");
+    if (feed.querySelector(".empty")) feed.innerHTML = "";
+    const dcls = Math.abs(delta) < 0.05 ? "flat" : delta > 0 ? "up" : "down";
+    const row = document.createElement("div");
+    row.className = "live-item";
+    row.innerHTML = `<div class="n">#${s.events_seen}</div><div class="t ${ev.injected ? "injected" : ""}"><i>${esc(ev.kind)}</i>${esc(ev.text)}</div>
+      <div class="d ${dcls}">${delta > 0 ? "+" : ""}${fmt(delta, 1)}</div>`;
+    feed.prepend(row);
+    while (feed.children.length > 80) feed.lastChild.remove();
+  }
+
+  const smax = Math.max(...s.shap.map((f) => Math.abs(f.shap)), 1e-9);
+  $("live-shap-sub").textContent = `class ${s.risk_level} · red pushes towards it, green away`;
+  $("live-shap").innerHTML = s.shap.map((f) => `<div class="bar-row"><div class="bar-label" title="${esc(f.feature)}">${esc(f.feature)} = ${esc(f.value)}</div>
+    <div class="bar-track"><div class="bar-fill" style="width:${Math.abs(f.shap) / smax * 100}%;background:${f.shap > 0 ? "#f43f5e" : "#10d97a"}"></div></div>
+    <div class="bar-value" style="color:${f.shap > 0 ? "#fda4af" : "#6ee7b7"}">${f.shap > 0 ? "+" : ""}${fmt(f.shap, 2)}</div></div>`).join("");
+  $("live-probs").innerHTML = probBars(s.probabilities);
+  const F = s.features;
+  $("live-feat").innerHTML = [["privilege", F.privilege_level], ["logins", F.login_count], ["failed rate", fmt(F.failed_login_rate, 2)],
+    ["night rate", fmt(F.night_login_rate, 2)], ["countries", F.unique_countries], ["devices", F.unique_devices],
+    ["accesses", F.access_count], ["resources", F.resource_count], ["sensitive", F.sensitive_resource_access],
+    ["download MB", fmt(F.data_download_volume, 0)], ["priv. changes", F.privilege_changes_count], ["unapproved", F.unapproved_changes]]
+    .map(([k, v]) => `<span class="chip">${k}: <b>${esc(v)}</b></span>`).join("");
+
+  liveChart();
+  liveGraph(s);
+}
+
+function liveChart() {
+  const h = LV.hist;
+  chart("live-chart", { type: "line", data: { labels: h.map((x) => x.n),
+    datasets: [
+      { label: "Live risk index", data: h.map((x) => x.risk), borderColor: "#818cf8", backgroundColor: "rgba(99,102,241,.15)", fill: true,
+        tension: .25, borderWidth: 2, pointRadius: 3, pointBackgroundColor: h.map((x) => RISK_COLORS[x.level]),
+        pointBorderColor: h.map((x) => x.injected ? "#fff" : RISK_COLORS[x.level]) },
+      ...(LV.stored ? [{ label: "Batch prediction (full history)", data: h.map(() => LV.stored.risk_index), borderColor: "#5b6478",
+        borderDash: [6, 4], borderWidth: 1.5, pointRadius: 0, fill: false }] : []),
+    ] },
+    options: { animation: false, scales: { ...axes({ y: { min: 0, max: 100, title: { display: true, text: "risk index" } } }),
+      x: { grid: GRID, title: { display: true, text: "events processed" } } }, plugins: { legend: { position: "bottom" } } } });
+}
+
+function liveGraph(s) {
+  const el = $("live-graph");
+  const g = s.graph;
+  const sig = g.nodes.map((n) => n.id + (n.admin ? "!" : "") + (n.new ? "*" : "")).join("|");
+  const col = RISK_COLORS[s.risk_level];
+  const paint = () => {
+    if (!LV.graph) return;
+    LV.graph.node.filter((d) => d.type === "identity").attr("fill", col).attr("stroke", col).attr("stroke-opacity", .35).attr("stroke-width", 9);
+  };
+  if (sig !== LV.graphSig) {
+    LV.graphSig = sig;
+    g.nodes.forEach((n) => { n.title = n.type === "resource" ? `${n.label} (${n.sensitivity})${n.new ? " - touched this session" : ""}` : n.label; });
+    LV.graph = forceGraph(el, g.nodes, g.edges, {
+      color: (d) => d.type === "identity" ? col : d.type === "system" ? (d.admin ? "#a855f7" : "#10d97a") : SENS_COLORS[d.sensitivity],
+      radius: (d) => d.type === "identity" ? 15 : d.type === "system" ? 10 : 5,
+      label: (d) => d.type === "resource" ? "" : d.type === "identity" ? `${d.label} · ${s.risk_level}` : d.label, dist: 55, height: 420 });
+    if (LV.graph) LV.graph.node.filter((d) => d.type === "resource" && d.new).attr("stroke", "#fff").attr("stroke-width", 3);
+  }
+  paint();
+  const b = s.blast;
+  $("live-graph-chips").innerHTML = [["Reachable resources", b.reachable_resources], ["Critical", b.reachable_critical], ["High", b.reachable_high],
+    ["Systems", b.reachable_systems], ["Admin systems", b.admin_systems]].map(([k, v]) => `<span class="chip">${k}: <b>${int(v)}</b></span>`).join("") +
+    `<span class="chip">Attack path: <b>${esc(b.attack_path || "n/a")}</b></span>`;
+}
+
+$("live-form").addEventListener("submit", (e) => { e.preventDefault(); liveStart(); });
+$("live-speed").addEventListener("change", () => { if (LV.timer) liveStartTimer(); });
+$("live-play").addEventListener("click", () => {
+  LV.paused = !LV.paused;
+  $("live-play").innerHTML = LV.paused ? "&#9654; Resume" : "&#9208; Pause";
+});
+
+const LOADERS = { overview: loadOverview, explorer: () => loadIdentities(1), live: loadLive, graph: loadGraph, performance: loadPerformance,
   compliance: loadCompliance, org: loadOrg };
 
 

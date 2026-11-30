@@ -20,6 +20,15 @@ call to the trained model - nothing is hard-coded in the UI.
     GET  /api/compliance              SOD + NIST/GDPR control gaps
     GET  /api/org                     department analytics + peer outliers
 
+    LIVE MONITOR (streaming events -> trained models re-predict after every event)
+    GET  /api/live/suggest            example identities per risk level
+    GET  /api/live/start/<id>         start a session: mode=replay (real history from an
+                                      empty state) or mode=baseline (full history loaded)
+    POST /api/live/event/<id>         apply ONE event, return the fresh prediction
+    GET  /api/live/scenario/<id>/<n>  generate the events of an attack scenario
+    GET  /api/live/fields             the editable fields for the custom-scenario panel
+    POST /api/live/custom/<id>        set/clear manual feature overrides, predict LIVE on them
+
 Works fully offline: Chart.js and D3 are bundled in static/js.
 
 Run:  python src/dashboard/app.py        then open http://127.0.0.1:5000
@@ -46,6 +55,8 @@ from common import (  # noqa: E402
 from interventions import ACTIONS, GRAPH_ACTIONS, PRIV_DOWN, graph_after_action  # noqa: E402
 from killchain import kill_chain  # noqa: E402
 from reach import ReachModel  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import live_engine  # noqa: E402
 
 os.chdir(PROJECT_ROOT)
 REPORTS = Path("reports")
@@ -627,6 +638,189 @@ def api_org():
     peers = pd.read_csv(REPORTS / "department_peer_outliers.csv").head(20)
     return jsonify({"departments": records(d), "peer_outliers": records(peers),
                     "metrics": rj("phase8c_metrics.json")})
+
+
+
+# ───────────────────────────── LIVE MONITOR ──────────────────────────────────
+# Streaming inference: every event updates running aggregates (live_engine.LiveState),
+# the SAME trained XGBoost models then re-predict on the updated feature row.
+
+LIVE = {}
+
+
+def live_raw():
+    if "raw_events" not in S:
+        S["raw_events"] = live_engine.RawEvents()
+        S["threat_model"] = joblib.load("models/xgb_threat_type.joblib")
+        S["threat_classes"] = list(joblib.load("models/le_threat_type.joblib").classes_)
+        S["anom_model"] = joblib.load("models/xgb_is_anomaly.joblib")
+        S["res_meta"] = {r: (S["rm"].res_sens[r], S["rm"].res_system[r]) for r in S["rm"].res_sens}
+        S["risk_sorted"] = np.sort(S["m"]["xgb_risk_index"].to_numpy())
+    return S["raw_events"]
+
+
+def live_ego(iid, st):
+    """Ego-network of the identity built from the LIVE accumulators."""
+    rm = S["rm"]
+    reach, admin_systems, direct = rm.reach(
+        iid, privilege_level=st.priv_level, max_rank=2,
+        direct_override=st.ok_resources, touched_override=st.ok_systems, held_override=st.held)
+    sens_rank = {"critical": 3, "high": 2, "medium": 1, "low": 0}
+    # always keep the newly touched resources visible, then the most sensitive reachable ones
+    pri = sorted(reach, key=lambda x: (x not in st.new_resources, -sens_rank[rm.res_sens[x]], x))
+    shown = pri[:30]
+    systems = sorted({rm.res_system[x] for x in shown} | admin_systems)
+    nodes = [{"id": iid, "label": iid, "type": "identity"}]
+    nodes += [{"id": f"S:{x}", "label": x, "type": "system", "admin": x in admin_systems} for x in systems]
+    nodes += [{"id": f"R:{x}", "label": x, "type": "resource", "sensitivity": rm.res_sens[x],
+               "new": x in st.new_resources} for x in shown]
+    edges = [{"source": iid, "target": f"R:{x}", "kind": "accessed" if x in direct else "reachable"}
+             for x in shown]
+    edges += [{"source": f"R:{x}", "target": f"S:{rm.res_system[x]}", "kind": "part_of"} for x in shown]
+    edges += [{"source": iid, "target": f"S:{x}", "kind": "admin"} for x in sorted(admin_systems)]
+    summ = rm.summarize(iid, reach, admin_systems, direct)
+    summ["blast_radius_score"] = round(summ["blast_radius_raw"] / S["raw_max"] * 100, 2)
+    return {"nodes": nodes, "edges": edges, "summary": summ}
+
+
+def live_snapshot(iid, st):
+    feat = st.features()
+    X = encode(add_derived_features(feat.copy()), S["meta"])
+    probs, risk, cls = predict(feat)
+    sv = S["explainer"].shap_values(X)
+    sv = np.stack(sv, axis=-1) if isinstance(sv, list) else np.asarray(sv)
+    contrib = sv[0, :, S["classes"].index(cls)]
+    cols = S["meta"]["feature_cols"]
+    order = np.argsort(-np.abs(contrib))[:8]
+    shap_rows = [{"feature": cols[j],
+                  "value": (str(feat.iloc[0][cols[j][:-4]]) if cols[j].endswith("_enc")
+                            else round(float(X.iloc[0, j]), 3)),
+                  "shap": round(float(contrib[j]), 4)} for j in order]
+    tp = S["threat_model"].predict_proba(X)[0]
+    top = np.argsort(-tp)[:3]
+    anomaly = float(S["anom_model"].predict_proba(X)[0][1])
+    ego = live_ego(iid, st)
+    pct = float(np.searchsorted(S["risk_sorted"], risk, side="right") / len(S["risk_sorted"]) * 100)
+    f = feat.iloc[0]
+    return {
+        "events_seen": st.n_events,
+        "risk_index": risk, "risk_level": cls, "probabilities": probs,
+        "threat": {"predicted": S["threat_classes"][int(top[0])],
+                   "top": [{"class": S["threat_classes"][int(j)], "p": round(float(tp[j]), 4)} for j in top]},
+        "anomaly_probability": round(anomaly, 4),
+        "percentile": round(pct, 1),
+        "shap": shap_rows,
+        "features": {k: (round(float(f[k]), 4) if k not in ("privilege_level",) else f[k]) for k in (
+            "privilege_level", "login_count", "failed_login_rate", "night_login_rate", "unique_countries",
+            "unique_devices", "access_count", "resource_count", "sensitive_resource_access",
+            "data_download_volume", "admin_actions", "privilege_changes_count", "privilege_escalations",
+            "unapproved_changes")},
+        "blast": ego["summary"],
+        "graph": {"nodes": ego["nodes"], "edges": ego["edges"]},
+    }
+
+
+@app.route("/api/live/suggest")
+def api_live_suggest():
+    m = S["m"]
+    out = []
+    for lvl in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+        sub = m[m["xgb_risk_level_pred"] == lvl].sort_values("attack_rank")
+        if len(sub):
+            if lvl == "LOW":   # a LOW identity with real privileges, so injected attacks visibly move it
+                sub = sub[sub["privilege_level"] != "user"].sort_values("identity_id")
+            r = sub.iloc[min(2, len(sub) - 1)] if lvl != "LOW" else sub.iloc[0]
+            out.append({"identity_id": r["identity_id"], "name": r["name"], "department": r["department"],
+                        "privilege_level": r["privilege_level"], "level": lvl})
+    return jsonify(out)
+
+
+@app.route("/api/live/start/<iid>")
+def api_live_start(iid):
+    iid = get_identity(iid)
+    raw = live_raw()
+    mode = request.args.get("mode", "replay")
+    if mode not in ("replay", "baseline"):
+        return jsonify({"error": "mode must be replay or baseline"}), 400
+    row = S["feat"].loc[iid]
+    st = live_engine.LiveState(row)
+    events = raw.events(iid)
+    queue = []
+    if mode == "baseline":
+        for ev in events:
+            st.apply(ev)
+    else:
+        queue = [{**ev, "text": live_engine.describe(ev)} for ev in events]
+    LIVE[iid] = st
+    r = S["m"].loc[iid]
+    return jsonify({
+        "identity": {"identity_id": iid, "name": r["name"], "department": r["department"],
+                     "job_title": r["job_title"], "privilege_level": r["privilege_level"],
+                     "mfa_enabled": int(r["mfa_enabled"])},
+        "mode": mode, "queue": queue, "total_events": len(events),
+        "stored": {"risk_index": float(r["xgb_risk_index"]), "risk_level": r["xgb_risk_level_pred"],
+                   "blast_radius_score": float(r["blast_radius_score"])},
+        "snapshot": live_snapshot(iid, st),
+        "scenarios": live_engine.SCENARIOS,
+    })
+
+
+@app.route("/api/live/event/<iid>", methods=["POST"])
+def api_live_event(iid):
+    iid = get_identity(iid)
+    st = LIVE.get(iid)
+    if st is None:
+        return jsonify({"error": "no live session - start one first"}), 409
+    ev = json_body().get("event")
+    if not isinstance(ev, dict) or ev.get("kind") not in live_engine.KINDS:
+        return jsonify({"error": "event with a valid kind is required"}), 400
+    try:
+        st.apply(ev)
+    except (KeyError, ValueError, TypeError) as e:
+        return jsonify({"error": f"bad event: {e}"}), 400
+    return jsonify({"snapshot": live_snapshot(iid, st), "text": live_engine.describe(ev)})
+
+
+@app.route("/api/live/fields")
+def api_live_fields():
+    return jsonify(live_engine.CUSTOM_FIELDS)
+
+
+@app.route("/api/live/custom/<iid>", methods=["POST"])
+def api_live_custom(iid):
+    """Apply (or clear) arbitrary manual feature overrides on the live session and predict now -
+    true live inference on whatever scenario is typed in, independent of any stored event."""
+    iid = get_identity(iid)
+    st = LIVE.get(iid)
+    if st is None:
+        return jsonify({"error": "no live session - start one first"}), 409
+    body = json_body()
+    if body.get("clear"):
+        st.clear_overrides()
+        return jsonify({"snapshot": live_snapshot(iid, st), "text": "Custom overrides cleared"})
+    clean, err = live_engine.validate_overrides(body.get("overrides"))
+    if err:
+        return jsonify({"error": err}), 400
+    if not clean:
+        return jsonify({"error": "overrides must set at least one field"}), 400
+    st.set_overrides(clean)
+    text = "Custom scenario: " + ", ".join(f"{k}={v}" for k, v in clean.items())
+    return jsonify({"snapshot": live_snapshot(iid, st), "text": text})
+
+
+@app.route("/api/live/scenario/<iid>/<name>")
+def api_live_scenario(iid, name):
+    iid = get_identity(iid)
+    st = LIVE.get(iid)
+    if st is None:
+        return jsonify({"error": "no live session - start one first"}), 409
+    raw = live_raw()
+    try:
+        events = live_engine.scenario_events(name, iid, raw, S["res_meta"], st)
+    except KeyError:
+        return jsonify({"error": f"unknown scenario {name}"}), 404
+    return jsonify({"scenario": name, "description": live_engine.SCENARIOS[name],
+                    "events": [{**e, "text": live_engine.describe(e)} for e in events]})
 
 
 if __name__ == "__main__":

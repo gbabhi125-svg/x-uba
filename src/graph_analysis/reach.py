@@ -59,17 +59,21 @@ class ReachModel:
         use = self.sys_usage.loc[iid].sort_index().sort_values(ascending=False, kind="stable")
         return set(use.index[:k])
 
-    def reach(self, iid, privilege_level=None, max_rank=2, keep_systems=None):
+    def reach(self, iid, privilege_level=None, max_rank=2, keep_systems=None,
+              direct_override=None, touched_override=None, held_override=None):
         """Set of reachable resource IDs, optionally under a hypothetical action.
 
         privilege_level : override the identity's own privilege level
         max_rank        : cap every held grant at this rank (0 user, 1 power-user, 2 admin)
         keep_systems    : only keep access / rights on these systems
+        *_override      : replace the identity's historical resources / systems used /
+                          held grants with a live accumulation (Live Monitor streaming)
         """
         plevel = privilege_level or self.privilege[iid]
-        direct = set(self.direct.get(iid, set()))
-        touched = set(self.sys_touched.get(iid, set()))
-        held = {s: min(r, max_rank) for s, r in self.held_by_id.get(iid, {}).items()}
+        direct = set(self.direct.get(iid, set()) if direct_override is None else direct_override)
+        touched = set(self.sys_touched.get(iid, set()) if touched_override is None else touched_override)
+        held = {s: min(r, max_rank) for s, r in
+                (self.held_by_id.get(iid, {}) if held_override is None else held_override).items()}
         if keep_systems is not None:
             direct = {x for x in direct if self.res_system[x] in keep_systems}
             touched &= keep_systems

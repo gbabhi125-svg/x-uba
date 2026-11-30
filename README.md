@@ -56,6 +56,23 @@ python src\simulator\attack_simulator.py --identity U05473   # one identity's fu
 `run_pipeline.py` stops at the first failing module and exits non-zero, so a
 failure can never be reported as success.
 
+## Live Monitor (real-time prediction)
+
+The dashboard's **Live Monitor** tab streams events (logins, resource accesses, privilege changes)
+for one identity and re-runs the *trained* models after every single event: risk level and index,
+threat type, anomaly probability, live SHAP, blast radius, and the identity highlighted in its
+privilege graph. `src/dashboard/live_engine.py` keeps the same aggregates the batch pipeline uses as
+running counters, so no model is retrained or changed.
+
+* **Replay real history**: feeds the identity's recorded events from an empty state; it finishes on the
+  exact batch feature row and prediction.
+* **Baseline + inject**: loads the full history, then injects brute force, account takeover,
+  exfiltration, privilege escalation or a full attack chain and shows the score react.
+
+Self-check: `python src/dashboard/live_engine.py --selftest` (replay == batch features for 300 sampled identities).
+The event stream is replayed from the generated dataset; connecting a real IAM/SIEM feed would only
+replace the event source, not the scoring path.
+
 ## Reproducibility
 
 - Fixed random seed (42) in every module.
