@@ -87,6 +87,11 @@ class LiveState:
         else:
             raise ValueError(f"unknown event kind {k!r}")
         self.n_events += 1
+        # A manual "custom scenario" override is a snapshot prediction, not a standing fact -
+        # once a new event streams in (replay resumes, or an attack scenario is injected) the
+        # live-accumulated truth must win again, or the overridden fields would silently stay
+        # frozen at the typed value forever, masking whatever the new events do to them.
+        self.overrides = {}
 
     def set_overrides(self, values):
         """Replace the manual override dict (arbitrary subset of feature columns). Values are

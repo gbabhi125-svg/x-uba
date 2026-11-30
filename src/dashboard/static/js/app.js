@@ -741,7 +741,11 @@ async function loadOrg() {
    Events are applied to the server's running feature aggregates one at a time; after each one the
    trained models re-predict (POST /api/live/event/<id>). Nothing here is computed in the browser. */
 const LV = { id: null, mode: null, pending: [], timer: null, paused: false, busy: false, hist: [], stored: null,
-             prev: null, graphSig: "", graph: null, total: 0, played: 0 };
+             prev: null, graphSig: "", graph: null, total: 0, played: 0, overrideActive: false };
+
+function clearCustomFormUI() {
+  $("live-custom-form").querySelectorAll("[data-k]").forEach((el) => { el.value = ""; $(`cf-${el.dataset.k}`).classList.remove("changed"); });
+}
 
 const CUSTOM_LABELS = { privilege_level: "Privilege", login_count: "Logins", failed_login_rate: "Failed-login rate",
   night_login_rate: "Night-login rate", unique_countries: "Countries", unique_devices: "Devices",
@@ -779,14 +783,16 @@ async function liveCustomSubmit(e) {
   $("live-custom-status").textContent = "Predicting...";
   try {
     const out = await post(`/api/live/custom/${encodeURIComponent(LV.id)}`, { overrides });
+    LV.overrideActive = true;
     LV.hist.push({ n: out.snapshot.events_seen + 0.5, risk: out.snapshot.risk_index, level: out.snapshot.risk_level, injected: true });
     liveRender(out.snapshot, { text: out.text, kind: "custom", injected: true }, out.snapshot.risk_index - (LV.prev ? LV.prev.risk_index : 0), false);
-    $("live-custom-status").textContent = "Predicted live on your scenario (not from the dataset).";
+    $("live-custom-status").textContent = "Predicted live on your scenario (not from the dataset). This holds until you Clear it or the next event streams in.";
   } catch (e2) { $("live-custom-status").textContent = e2.message; }
 }
 async function liveCustomClear() {
   if (!LV.id) return;
-  $("live-custom-form").querySelectorAll("[data-k]").forEach((el) => { el.value = ""; $(`cf-${el.dataset.k}`).classList.remove("changed"); });
+  LV.overrideActive = false;
+  clearCustomFormUI();
   try {
     const out = await post(`/api/live/custom/${encodeURIComponent(LV.id)}`, { clear: true });
     liveRender(out.snapshot, { text: out.text, kind: "custom", injected: false }, 0, false);
@@ -812,10 +818,10 @@ const liveTick = () => $("page-live").classList.contains("active");
 async function liveStart() {
   const id = $("live-id").value.trim().toUpperCase();
   if (!id) return;
-  clearInterval(LV.timer); LV.timer = null; LV.pending = []; LV.hist = []; LV.prev = null; LV.graphSig = ""; LV.played = 0;
+  clearInterval(LV.timer); LV.timer = null; LV.pending = []; LV.hist = []; LV.prev = null; LV.graphSig = ""; LV.played = 0; LV.overrideActive = false;
   $("live-status").innerHTML = spinner("Starting session, loading models and event history...");
   $("live-feed").innerHTML = `<div class="empty">No events yet</div>`;
-  $("live-custom-form").querySelectorAll("[data-k]").forEach((el) => { el.value = ""; $(`cf-${el.dataset.k}`).classList.remove("changed"); });
+  clearCustomFormUI();
   $("live-custom-status").textContent = "";
   try {
     const d = await api(`/api/live/start/${encodeURIComponent(id)}?mode=${$("live-mode").value}`);
@@ -851,6 +857,10 @@ async function liveStep() {
     const before = LV.prev ? LV.prev.risk_index : out.snapshot.risk_index;
     LV.hist.push({ n: out.snapshot.events_seen, risk: out.snapshot.risk_index, level: out.snapshot.risk_level, injected: !!ev.injected });
     liveRender(out.snapshot, { text: ev.text || out.text, kind: ev.kind, injected: !!ev.injected }, out.snapshot.risk_index - before, false);
+    // The server drops any custom-scenario override the moment a new event streams in
+    // (live_engine.LiveState.apply) - mirror that here so the form never shows a "changed"
+    // value that the backend has already stopped applying.
+    if (LV.overrideActive) { LV.overrideActive = false; clearCustomFormUI(); $("live-custom-status").textContent = "Custom overrides cleared automatically - a new event streamed in."; }
   } catch (e) { LV.pending = []; fail($("live-status"), e); }
   LV.busy = false;
 }
